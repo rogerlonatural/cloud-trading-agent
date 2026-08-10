@@ -2,7 +2,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import fubon_agent.api.fubon_api as fubon_api_module
 from fubon_agent.api.base import NeedRetryError, NotEnoughMoneyError
@@ -254,19 +254,87 @@ class TestOrderBatching(unittest.TestCase):
         self.assertEqual(order.lot, 3)
         self.assertEqual(order.price, "44214")
 
-    def test_has_open_interest_also_checks_txf_for_mxf(self):
+    def test_has_open_interest_index_family_single_call_for_mxf(self):
+        """CHECK_OPEN_INTEREST on MXF expands to TXF+MXF+TMF via index_family."""
         agent = make_agent()
         agent._has_open_interest = MagicMock(
-            side_effect=[
-                (dict(api="list_positions", success=True, result="[]"), [], []),
-                (dict(api="list_positions", success=True, result="[]"), [], []),
-            ]
+            return_value=(
+                dict(api="list_positions", success=True, result="[]"),
+                [],
+                [],
+            )
         )
 
-        agent.HasOpenInterest("MXF202404")
+        result = agent.HasOpenInterest("MXF202404")
 
-        self.assertEqual(agent._has_open_interest.call_count, 2)
-        self.assertEqual(agent._has_open_interest.call_args_list[1].args[0], "TXF202404")
+        agent._has_open_interest.assert_called_once_with(
+            "MXF202404", index_family=True
+        )
+        self.assertEqual(len(result), 1)
+        self.assertTrue(result[0]["success"])
+
+    def test_has_open_interest_index_family_for_txf_and_tmf(self):
+        agent = make_agent()
+        agent._has_open_interest = MagicMock(
+            return_value=(
+                dict(api="list_positions", success=True, result="[]"),
+                [],
+                [],
+            )
+        )
+
+        agent.HasOpenInterest("TXFH6")
+        agent.HasOpenInterest("TMFH6")
+
+        self.assertEqual(
+            agent._has_open_interest.call_args_list[0],
+            call("TXFH6", index_family=True),
+        )
+        self.assertEqual(
+            agent._has_open_interest.call_args_list[1],
+            call("TMFH6", index_family=True),
+        )
+
+    def test_has_open_interest_non_family_keeps_exact_match(self):
+        agent = make_agent()
+        agent._has_open_interest = MagicMock(
+            return_value=(
+                dict(api="list_positions", success=True, result="[]"),
+                [],
+                [],
+            )
+        )
+
+        agent.HasOpenInterest("BRF")
+
+        agent._has_open_interest.assert_called_once_with("BRF", index_family=False)
+
+    def test_has_open_interest_returns_all_three_series_positions(self):
+        """One list_positions book filtered to FITX+FIMTX+FITM for TMF query."""
+        agent = make_agent()
+        book = [
+            MagicMock(symbol="FITX", buy_sell=BSAction.Buy, lot=1),
+            MagicMock(symbol="FIMTX", buy_sell=BSAction.Sell, lot=2),
+            MagicMock(symbol="FITM", buy_sell=BSAction.Buy, lot=3),
+            MagicMock(symbol="BRF", buy_sell=BSAction.Buy, lot=1),
+        ]
+        agent.sdk.futopt_accounting.query_single_position.return_value = MagicMock(
+            is_success=True, data=book
+        )
+        agent.sdk.futopt.get_order_results.return_value = MagicMock(
+            is_success=True, data=[]
+        )
+
+        response, trades, positions = agent._has_open_interest(
+            "TMFH6", index_family=True
+        )
+
+        self.assertTrue(response["success"])
+        self.assertEqual(trades, [])
+        self.assertEqual({p.symbol for p in positions}, {"FITX", "FIMTX", "FITM"})
+        # Trading path: exact series only
+        _, _, exact = agent._has_open_interest("TMFH6", index_family=False)
+        self.assertEqual({p.symbol for p in exact}, {"FITM"})
 
 
 class TestBuyMaxQty(unittest.TestCase):

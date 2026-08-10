@@ -70,6 +70,34 @@ ACCOUNTING_SYMBOL_BY_ROOT = {
     "TMF": "FITM",  # confirmed live: HybridPosition.symbol=FITM -> TMFH6
 }
 
+# Equity-index futures family: TXF (large), MXF (small), TMF (micro).
+# When CHECK_OPEN_INTEREST receives a product in this family, filter matches
+# all three series — not a single contract code. (Port of etensword-agent.)
+INDEX_FUTURES_SERIES_PREFIXES: tuple[str, ...] = ("TXF", "MXF", "TMF")
+# Longest-first so FIMTX is matched before FITX when using startswith.
+INDEX_FUTURES_ACCOUNTING_SYMBOLS: tuple[str, ...] = ("FIMTX", "FITX", "FITM")
+
+
+def is_index_futures_family(product: str) -> bool:
+    """True if product is TXF/MXF/TMF root or a specific contract in those series."""
+    if not product:
+        return False
+    return str(product).upper().startswith(INDEX_FUTURES_SERIES_PREFIXES)
+
+
+def is_index_futures_code(code: str) -> bool:
+    """True for order roots (TXF/MXF/TMF*) or Fubon accounting (FITX/FIMTX/FITM*)."""
+    if not code:
+        return False
+    c = str(code).upper()
+    if c.startswith(INDEX_FUTURES_SERIES_PREFIXES):
+        return True
+    for acct in INDEX_FUTURES_ACCOUNTING_SYMBOLS:
+        if c == acct or c.startswith(acct):
+            return True
+    return False
+
+
 # Fubon often returns is_success=False + these messages for empty query sets
 # (positions / order results) instead of is_success=True with data=[].
 # Treat as empty list, not a hard SDK failure (live 2026-07-31 MAYDAY MXFH6/TXFH6).
@@ -887,12 +915,15 @@ class OrderAgent(OrderAgentBase):
 
     # -- position / order queries --------------------------------------------
 
-    def _list_positions(self, product="__ALL__"):
+    def _list_positions(self, product="__ALL__", *, index_family=False):
         """Query positions via futopt_accounting (not futopt.*).
 
         Docs: sdk.futopt_accounting.query_hybrid_position(account)
               sdk.futopt_accounting.query_single_position(account)
         Both return all account positions; we filter by product family client-side.
+
+        When ``index_family=True`` and product is TXF/MXF/TMF, keep positions
+        from **all three** series (order roots + FITX/FIMTX/FITM accounting).
         """
         accounting = self.sdk.futopt_accounting
         self._rate_limiter.acquire()
@@ -904,11 +935,15 @@ class OrderAgent(OrderAgentBase):
         positions = self._unwrap_sdk_list(raw)
         if product != "__ALL__":
             positions = [
-                p for p in positions if self._position_matches_product(p, product)
+                p
+                for p in positions
+                if self._position_matches_product(
+                    p, product, index_family=index_family
+                )
             ]
         return positions
 
-    def _list_working_orders(self, product="__ALL__"):
+    def _list_working_orders(self, product="__ALL__", *, index_family=False):
         self._rate_limiter.acquire()
         raw = self.sdk.futopt.get_order_results(self.current_account)
         order_results = self._unwrap_sdk_list(raw)
@@ -917,18 +952,22 @@ class OrderAgent(OrderAgentBase):
             status = str(getattr(o, "status", getattr(o, "order_status", "")))
             if status in (ORDER_STATUS_CANCELLED, ORDER_STATUS_FILLED):
                 continue
-            if product != "__ALL__" and not self._order_matches_product(o, product):
+            if product != "__ALL__" and not self._order_matches_product(
+                o, product, index_family=index_family
+            ):
                 continue
             trades.append(o)
         return trades
 
-    def _order_matches_product(self, order, product) -> bool:
+    def _order_matches_product(self, order, product, *, index_family=False) -> bool:
         order_sym = str(
             getattr(order, "symbol", getattr(order, "stock_no", "")) or ""
         ).upper()
         if not order_sym:
             return True
         product_u = str(product).upper()
+        if index_family and is_index_futures_family(product_u):
+            return is_index_futures_code(order_sym)
         root = self._product_root(product_u)
         if order_sym == product_u or order_sym.startswith(root):
             return True
@@ -983,7 +1022,7 @@ class OrderAgent(OrderAgentBase):
             )
         return json.dumps(wrap_results, default=str)
 
-    def _has_open_interest(self, product):
+    def _has_open_interest(self, product, *, index_family=False):
         if not self.current_account:
             return (
                 dict(
@@ -994,12 +1033,18 @@ class OrderAgent(OrderAgentBase):
                 None,
                 None,
             )
+        logger.info(
+            f"[{self.trace_id}] _has_open_interest > product={product} "
+            f"index_family={index_family}"
+        )
         retry = 0
         session_reconnects = 0
         while True:
             try:
-                positions = self._list_positions(product)
-                trades = self._list_working_orders(product)
+                positions = self._list_positions(product, index_family=index_family)
+                trades = self._list_working_orders(
+                    product, index_family=index_family
+                )
                 return (
                     dict(
                         api="list_positions",
@@ -1282,12 +1327,25 @@ class OrderAgent(OrderAgentBase):
         return [dict(api="ListProfitLoss", success=False, result="Not implemented yet")]
 
     def HasOpenInterest(self, product: str):
+        """
+        CHECK_OPEN_INTEREST entry.
+
+        For TXF/MXF/TMF (any contract in those series), a single
+        ``_has_open_interest`` call returns positions/trades across
+        **all three** series (order roots + FITX/FIMTX/FITM accounting).
+        Other products keep exact/root matching. Trading paths
+        (Buy/Close/MayDay) keep ``index_family=False``.
+        """
         result = []
-        response, _, _ = self._has_open_interest(product)
+        logger.info(f"[{self.trace_id}] HasOpenInterest > product: {product}")
+        family = is_index_futures_family(product)
+        if family:
+            logger.info(
+                f"[{self.trace_id}] HasOpenInterest > index-futures family "
+                f"(TXF+MXF+TMF) match for product={product}"
+            )
+        response, _, _ = self._has_open_interest(product, index_family=family)
         result.append(response)
-        if product.startswith("MXF"):
-            response, _, _ = self._has_open_interest(product.replace("MXF", "TXF"))
-            result.append(response)
         return result
 
     def _mayday_futures(self, product, price=None):
@@ -1344,16 +1402,31 @@ class OrderAgent(OrderAgentBase):
                     return [dict(api="MayDay", success=False, result=str(e))]
                 retry += 1
 
-    def _position_matches_product(self, position, product, converted=None) -> bool:
+    def _position_matches_product(
+        self, position, product, converted=None, *, index_family=False
+    ) -> bool:
         """Match HybridPosition/Position to strategy product (TXF/MXF/TMF/...).
 
-        Accounting uses FITX/FIMTX/FTMX + expiry; order book may use TXFD4.
+        Accounting uses FITX/FIMTX/FITM + expiry; order book may use TXFD4.
+
+        When ``index_family=True`` and product is in the TXF/MXF/TMF family,
+        match any position in all three series (CHECK_OPEN_INTEREST only).
+        Trading paths keep the default exact/root match.
         """
+        if product == "__ALL__":
+            return True
         pos_sym = getattr(position, "symbol", getattr(position, "stock_no", None))
         if pos_sym is None:
             return True
         pos_u = str(pos_sym).upper()
         product_u = str(product).upper()
+        if index_family and is_index_futures_family(product_u):
+            if is_index_futures_code(pos_u):
+                return True
+            order_sym = self._position_order_symbol(position)
+            if order_sym and is_index_futures_code(str(order_sym)):
+                return True
+            return False
         root = self._product_root(product_u)
         acct = self._accounting_symbol_for_product(product_u)
         if pos_u == product_u or pos_u == acct or pos_u.startswith(root):
