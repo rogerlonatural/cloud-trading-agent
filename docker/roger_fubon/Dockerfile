@@ -1,4 +1,4 @@
-FROM asia-east1-docker.pkg.dev/etensword-order-agent/agents/fubon-agent-app:20260810111406
+FROM asia-east1-docker.pkg.dev/etensword-order-agent/agents/fubon-agent-app:20260819155438
 
 # Trader secrets: agent_settings.yaml + .pfx (+ api-key if used)
 COPY ./.cert/* /app/config/
