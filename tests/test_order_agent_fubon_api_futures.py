@@ -198,13 +198,29 @@ class TestOrderBatching(unittest.TestCase):
         order_arg = agent.sdk.futopt.place_order.call_args.args[1]
         self.assertEqual(order_arg.symbol, "TXFD4")
 
-    def test_place_order_marks_failure_on_failed_status(self):
+    def test_place_order_status_90_raises_not_enough_money(self):
         agent = make_agent()
-        agent.sdk.futopt.place_order.return_value = MagicMock(order_no="ord-1", status="90")
+        agent.sdk.futopt.place_order.return_value = MagicMock(
+            order_no="ord-1", status="90", error_message="超過交易額度"
+        )
 
-        response = agent._place_order("TXF", "B", price=0, qty=1)
+        with self.assertRaises(NotEnoughMoneyError) as ctx:
+            agent._place_order("TXF", "B", price=0, qty=1)
 
-        self.assertFalse(response["success"])
+        self.assertIn("insufficient quota", str(ctx.exception))
+
+    def test_place_order_status_90_on_result_data_raises(self):
+        agent = make_agent()
+        agent.sdk.futopt.place_order.return_value = SimpleNamespace(
+            is_success=True,
+            message=None,
+            data=SimpleNamespace(
+                order_no="ord-1", status=90, error_message="超過交易額度"
+            ),
+        )
+
+        with self.assertRaises(NotEnoughMoneyError):
+            agent._place_order("MXFH6", "S", price=0, qty=3)
 
     def test_dry_run_short_circuits_without_calling_sdk_place_order(self):
         agent = make_agent()
@@ -584,6 +600,48 @@ class TestPriceChasingRetry(unittest.TestCase):
 
         self.assertEqual(qtys_seen, [3, 2, 1])
         self.assertTrue(result[-1]["success"])
+
+    def test_close_and_sell_reduces_qty_on_place_status_90(self):
+        agent = make_agent()
+        agent._get_market_ref_price = MagicMock(return_value=None)
+        agent._check_order_info = MagicMock(
+            return_value=dict(api="check_order_info", success=True, result="[]")
+        )
+        agent._has_open_interest = MagicMock(
+            return_value=(
+                dict(api="list_positions", success=True, result="[]"),
+                [],
+                [],
+            )
+        )
+        lots = []
+
+        def place(_account, order):
+            lots.append(order.lot)
+            if order.lot > 1:
+                return MagicMock(
+                    order_no="ord-fail",
+                    status="90",
+                    error_message="超過交易額度",
+                )
+            return MagicMock(order_no="ord-ok", status="10")
+
+        agent.sdk.futopt.place_order.side_effect = place
+        result = agent.CloseAndSell("MXFH6", price=44487, qty=3)
+
+        self.assertEqual(lots, [3, 2, 1])
+        placed = [r for r in result if r.get("api") == "place_order"]
+        self.assertTrue(placed[-1]["success"])
+
+    def test_classify_status_90_is_not_enough_money(self):
+        agent = make_agent()
+        err = agent._classify_order_failure("90", "超過交易額度")
+        self.assertIsInstance(err, NotEnoughMoneyError)
+
+    def test_classify_other_status_is_need_retry(self):
+        agent = make_agent()
+        err = agent._classify_order_failure("10", "not failed")
+        self.assertIsInstance(err, NeedRetryError)
 
 
 class TestMarginPreCheck(unittest.TestCase):

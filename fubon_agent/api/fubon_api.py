@@ -905,13 +905,47 @@ class OrderAgent(OrderAgentBase):
             )
         return True
 
-    def _classify_order_failure(self, status_code, message) -> Exception:
-        """Fallback classifier for post-hoc order failures. No confirmed
-        Fubon sub-code for insufficient margin exists yet (only generic status
-        90) -- default to NeedRetryError (price-chase) rather than
-        NotEnoughMoneyError (qty reduction) until real codes are found.
+    @staticmethod
+    def _sdk_attr(obj, *names):
+        """First non-mock attribute among names (Fubon Result vs FutOptOrderResult)."""
+        if obj is None:
+            return None
+        for name in names:
+            val = getattr(obj, name, None)
+            if val is None or val == "":
+                continue
+            if type(val).__name__ in ("MagicMock", "Mock", "AsyncMock"):
+                continue
+            return val
+        return None
+
+    def _unwrap_order_payload(self, raw):
+        """Unwrap Result{is_success, data: FutOptOrderResult} when present.
+
+        Tests often pass a bare MagicMock with status/order_no on the mock itself.
+        Live SDK returns the Result wrapper; status 90 lives on data.
         """
-        return NeedRetryError(f"Order failed, status={status_code}, message={message}")
+        data = self._sdk_attr(raw, "data")
+        if data is None:
+            return raw
+        if self._sdk_attr(data, "status", "order_status", "order_no", "order_id") is None:
+            return raw
+        return data
+
+    def _classify_order_failure(self, status_code, message) -> Exception:
+        """Map post-hoc order failures to retry strategy.
+
+        Fubon has no dedicated sub-code for quota/margin (unlike Shioaji 99Q9).
+        Treat generic status 90 (委託失敗) as insufficient quota and reduce qty
+        before chasing price.
+        """
+        status = str(status_code)
+        text = "" if message is None else str(message)
+        if status == ORDER_STATUS_FAILED:
+            return NotEnoughMoneyError(
+                f"Order failed (status={status}), treated as insufficient quota: {text}"
+            )
+        return NeedRetryError(f"Order failed, status={status}, message={text}")
 
     # -- position / order queries --------------------------------------------
 
@@ -1208,7 +1242,8 @@ class OrderAgent(OrderAgentBase):
                     )
                     if order_id == target_order and status == ORDER_STATUS_FAILED:
                         raise self._classify_order_failure(
-                            status, getattr(trade, "message", "")
+                            status,
+                            self._sdk_attr(trade, "error_message", "message") or "",
                         )
 
             if retry >= ORDER_CHECK_MAX_RETRY:
@@ -1305,12 +1340,16 @@ class OrderAgent(OrderAgentBase):
                 return dict(api="place_order", success=True, result="dry_run", order_id="dry_run")
 
             order = self._create_futures_order(buy_sell, price, qty, symbol)
-            trade = self._retry_place_order(order)
+            trade = self._unwrap_order_payload(self._retry_place_order(order))
             status = str(getattr(trade, "status", getattr(trade, "order_status", "")))
-            success = status != ORDER_STATUS_FAILED
+            if status == ORDER_STATUS_FAILED:
+                raise self._classify_order_failure(
+                    status,
+                    self._sdk_attr(trade, "error_message", "message") or "",
+                )
             return dict(
                 api="place_order",
-                success=success,
+                success=True,
                 result=self._wrap_place_order_result(trade),
                 order_id=getattr(trade, "order_no", getattr(trade, "order_id", None)),
             )
@@ -1396,6 +1435,10 @@ class OrderAgent(OrderAgentBase):
                 return [dict(api="MayDay", success=False, result="Stock MayDay is not implemented yet (TODO)")]
             try:
                 return self._mayday_futures(product, price)
+            except NotEnoughMoneyError as e:
+                # MayDay closes existing lots; do not qty-reduce a flatten.
+                logger.error(f"[{self.trace_id}] MayDay quota/margin failure {e}")
+                return [dict(api="MayDay", success=False, result=str(e))]
             except NeedRetryError as e:
                 if retry > 2:
                     logger.error(f"[{self.trace_id}] Error after retry MayDay {e}")
