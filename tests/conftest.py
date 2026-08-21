@@ -38,6 +38,9 @@ class _TimeInForce:
 
 class _FutOptOrderType:
     Auto = _Enum("Auto")
+    Close = _Enum("Close")
+    New = _Enum("New")
+    FdayTrade = _Enum("FdayTrade")
 
 
 class _FubonSDK:

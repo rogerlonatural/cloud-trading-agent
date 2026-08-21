@@ -6,7 +6,13 @@ from unittest.mock import MagicMock, call, patch
 
 import fubon_agent.api.fubon_api as fubon_api_module
 from fubon_agent.api.base import NeedRetryError, NotEnoughMoneyError
-from fubon_agent.api.fubon_api import BSAction, OrderAgent, RateLimiter
+from fubon_agent.api.fubon_api import (
+    BSAction,
+    FutOptOrderType,
+    OrderAgent,
+    RateLimiter,
+    _sanitize_user_def,
+)
 
 
 def make_agent():
@@ -104,6 +110,8 @@ class TestOrderBatching(unittest.TestCase):
         self.assertEqual(agent.sdk.futopt.place_order.call_count, 3)
         qtys = [call.args[1].lot for call in agent.sdk.futopt.place_order.call_args_list]
         self.assertEqual(qtys, [20, 20, 5])
+        for placed in agent.sdk.futopt.place_order.call_args_list:
+            self.assertEqual(placed.args[1].order_type, FutOptOrderType.Close)
         placed = [r for r in results if r.get("api") == "place_order"]
         self.assertTrue(all(r["success"] for r in placed))
 
@@ -149,6 +157,7 @@ class TestOrderBatching(unittest.TestCase):
             order = call.args[1]
             self.assertEqual(order.buy_sell, BSAction.Sell)
             self.assertEqual(order.lot, 1)
+            self.assertEqual(order.order_type, FutOptOrderType.Close)
         placed = [r for r in results if r.get("api") == "place_order"]
         self.assertEqual(len(placed), 2)
         self.assertTrue(all(r["success"] for r in placed))
@@ -184,8 +193,165 @@ class TestOrderBatching(unittest.TestCase):
         # Short → close with Buy
         self.assertEqual(order.buy_sell, BSAction.Buy)
         self.assertEqual(order.lot, 3)
+        self.assertEqual(order.order_type, FutOptOrderType.Close)
         placed = [r for r in results if r.get("api") == "place_order"]
         self.assertEqual(len(placed), 1)
+
+    def test_mayday_uses_close_not_auto(self):
+        """Live 2026-08-21: Auto after flatten opened 4 MXFI6 shorts (a0AaZ/a0Aaa/a0Aao).
+
+        MAYDAY must send FutOptOrderType.Close so extra size is rejected, not 新倉.
+        """
+        agent = make_agent()
+        pos1 = MagicMock(symbol="FIMTX", buy_sell=BSAction.Buy, lot=2)
+        pos2 = MagicMock(symbol="FIMTX", buy_sell=BSAction.Buy, lot=1)
+        agent._has_open_interest = MagicMock(
+            return_value=(
+                dict(api="list_positions", success=True, result="[]"),
+                [],
+                [pos1, pos2],
+            )
+        )
+        agent._check_order_info = MagicMock(
+            return_value=dict(api="check_order_info", success=True, result="{}")
+        )
+        agent.sdk.futopt.place_order.return_value = MagicMock(
+            order_no="a0AaL", status="10"
+        )
+        agent.sdk.futopt.convert_symbol.return_value = "MXFI6"
+
+        agent._mayday_futures("MXFI6", price=44717)
+
+        self.assertEqual(agent.sdk.futopt.place_order.call_count, 2)
+        lots = []
+        for placed in agent.sdk.futopt.place_order.call_args_list:
+            order = placed.args[1]
+            self.assertEqual(order.buy_sell, BSAction.Sell)
+            self.assertEqual(order.order_type, FutOptOrderType.Close)
+            self.assertNotEqual(order.order_type, FutOptOrderType.Auto)
+            lots.append(order.lot)
+        self.assertEqual(lots, [2, 1])
+
+        estimate_order = agent.sdk.futopt.query_estimate_margin.call_args.args[1]
+        self.assertEqual(estimate_order.order_type, FutOptOrderType.Close)
+
+    def test_position_qty_ignores_orig_lots(self):
+        """orig_lots is 原始口數, not remaining. Using it after flatten re-sold 新倉."""
+        agent = make_agent()
+        leftover = SimpleNamespace(
+            orig_lots=3, tradable_lot=None, tradable_lots=None, lot=None, quantity=None
+        )
+        self.assertEqual(agent._position_qty(leftover), 0)
+
+    def test_position_qty_zero_tradable_not_orig_lots(self):
+        agent = make_agent()
+        leftover = SimpleNamespace(tradable_lot=0, orig_lots=3, lot=3, quantity=3)
+        self.assertEqual(agent._position_qty(leftover), 0)
+
+    def test_position_qty_uses_tradable_lot(self):
+        agent = make_agent()
+        pos = SimpleNamespace(tradable_lot=2, orig_lots=5, lot=5)
+        self.assertEqual(agent._position_qty(pos), 2)
+
+    def test_mayday_skips_stale_orig_lots_rows_after_flatten(self):
+        """Live 2026-08-21: after a0AaL/M closed 3 longs, query still showed orig 2+1."""
+        agent = make_agent()
+        leftover1 = SimpleNamespace(
+            symbol="FIMTX", buy_sell=BSAction.Buy, orig_lots=2
+        )
+        leftover2 = SimpleNamespace(
+            symbol="FIMTX", buy_sell=BSAction.Buy, orig_lots=1
+        )
+        agent._has_open_interest = MagicMock(
+            return_value=(
+                dict(api="list_positions", success=True, result="[]"),
+                [],
+                [leftover1, leftover2],
+            )
+        )
+
+        results = agent._mayday_futures("MXFI6", price=44717)
+
+        agent.sdk.futopt.place_order.assert_not_called()
+        self.assertTrue(results[0]["success"])
+        self.assertFalse(any(r.get("api") == "place_order" for r in results))
+
+    def test_check_order_info_flatten_treats_zero_tradable_as_flat(self):
+        agent = make_agent()
+        leftover = SimpleNamespace(
+            symbol="FIMTX",
+            buy_sell=BSAction.Buy,
+            tradable_lot=0,
+            orig_lots=2,
+        )
+        agent._has_open_interest = MagicMock(
+            return_value=(
+                dict(api="list_positions", success=True, result="[]"),
+                [],
+                [leftover],
+            )
+        )
+
+        result = agent._check_order_info("MXFI6", None)
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["api"], "check_order_info")
+
+    def test_mayday_verifies_flatten_once_after_all_closes(self):
+        """Per-order empty-book checks fail while the second 2+1 close is still open."""
+        agent = make_agent()
+        pos1 = MagicMock(symbol="FIMTX", buy_sell=BSAction.Buy, lot=2)
+        pos2 = MagicMock(symbol="FIMTX", buy_sell=BSAction.Buy, lot=1)
+        agent._has_open_interest = MagicMock(
+            return_value=(
+                dict(api="list_positions", success=True, result="[]"),
+                [],
+                [pos1, pos2],
+            )
+        )
+        agent._check_order_info = MagicMock(
+            return_value=dict(api="check_order_info", success=True, result="{}")
+        )
+        agent.sdk.futopt.place_order.side_effect = [
+            MagicMock(order_no="a0AaL", status="10"),
+            MagicMock(order_no="a0AaM", status="10"),
+        ]
+
+        agent._mayday_futures("MXFI6")
+
+        self.assertEqual(agent.sdk.futopt.place_order.call_count, 2)
+        agent._check_order_info.assert_called_once_with("MXFI6", None, "a0AaM")
+
+    def test_place_order_defaults_to_auto_order_type(self):
+        agent = make_agent()
+        agent.sdk.futopt.place_order.return_value = MagicMock(
+            order_no="ord-1", status="10"
+        )
+
+        agent._place_order("TXFD4", "B", price=0, qty=1)
+
+        order = agent.sdk.futopt.place_order.call_args.args[1]
+        self.assertEqual(order.order_type, FutOptOrderType.Auto)
+        self.assertEqual(order.user_def, "testtrace")
+
+    def test_sanitize_user_def_strips_fubon_invalid_chars(self):
+        """Live 2026-08-21 on_event 401: 無效字元[ ..---_-] from command_id."""
+        raw = "TXF 1.3.2m-MXFI6-small-roger_fubon-1787250602929"
+        cleaned = _sanitize_user_def(raw)
+        self.assertEqual(cleaned, "TXF132mMXFI6smallrogerfubon1787250602929")
+        self.assertRegex(cleaned, r"^[A-Za-z0-9]+$")
+        self.assertIn("1787250602929", cleaned)
+
+    def test_sanitize_user_def_empty_falls_back(self):
+        self.assertEqual(_sanitize_user_def(""), "FubonAgent")
+        self.assertEqual(_sanitize_user_def(" --- "), "FubonAgent")
+
+    def test_create_futures_order_uses_sanitized_user_def(self):
+        agent = make_agent()
+        agent.trace_id = "TXF 1.3.2m-MXFI6-small-roger_fubon-1787250602929"
+        order = agent._create_futures_order("S", 44717, 2, "MXFI6")
+        self.assertEqual(order.user_def, "TXF132mMXFI6smallrogerfubon1787250602929")
+        self.assertEqual(agent._last_user_def, order.user_def)
 
     def test_place_order_passes_contract_symbol_through(self):
         # convert_symbol needs accounting_sym+expiry; full order codes pass through.
@@ -371,7 +537,9 @@ class TestBuyMaxQty(unittest.TestCase):
         agent._buy_futures("TXF", price=100, qty=3, max_qty=0)
 
         self.assertEqual(agent.sdk.futopt.place_order.call_count, 1)
-        self.assertEqual(agent.sdk.futopt.place_order.call_args.args[1].lot, 3)
+        open_order = agent.sdk.futopt.place_order.call_args.args[1]
+        self.assertEqual(open_order.lot, 3)
+        self.assertEqual(open_order.order_type, FutOptOrderType.Auto)
 
     def test_buy_max_qty_caps_open_size_given_existing_long(self):
         # exist_buy=3, qty=3, max_qty=5 => place 2
@@ -735,6 +903,29 @@ class TestMarginPreCheck(unittest.TestCase):
         self.assertEqual(order.symbol, "TMFH6")
         self.assertEqual(order.price, "44214")
         self.assertEqual(order.lot, 3)
+        self.assertEqual(order.order_type, FutOptOrderType.Auto)
+
+    def test_margin_estimate_uses_explicit_close_order_type(self):
+        agent = make_agent()
+        agent.sdk.futopt.query_estimate_margin.return_value = MagicMock(
+            is_success=True,
+            data=SimpleNamespace(estimate_margin=1),
+        )
+        agent.sdk.futopt_accounting.query_margin_equity.return_value = MagicMock(
+            is_success=True,
+            data=SimpleNamespace(available_margin=999999),
+        )
+
+        agent._check_margin_sufficient(
+            "MXFI6",
+            2,
+            buy_sell="S",
+            price=44717,
+            order_type=FutOptOrderType.Close,
+        )
+
+        order = agent.sdk.futopt.query_estimate_margin.call_args.args[1]
+        self.assertEqual(order.order_type, FutOptOrderType.Close)
 
     def test_camel_case_field_aliases(self):
         agent = make_agent()
@@ -922,6 +1113,35 @@ class TestReconnect(unittest.TestCase):
         agent._connected = True
         agent._on_event(None, {"code": "100"})
         self.assertTrue(agent._connected)
+
+    def test_on_event_401_user_def_does_not_mark_session_dead(self):
+        agent = make_agent()
+        agent._connected = True
+        agent.trace_id = "TXF 1.3.2m-MXFI6"
+        agent._last_user_def = "TXF132mMXFI6"
+        agent._on_event(
+            "401",
+            "[委託單資訊] 自訂欄位包含無效字元[ ..---_-]，已清空該欄位；請使用英數字 (a-z, A-Z, 0-9)。",
+        )
+        self.assertTrue(agent._connected)
+
+    @patch("fubon_agent.api.fubon_api.logger")
+    def test_on_event_401_logs_user_def_context(self, mock_logger):
+        agent = make_agent()
+        agent.trace_id = "TXF 1.3.2m-MXFI6-small-roger_fubon-1787250602929"
+        agent._last_user_def = "TXF132mMXFI6smallrogerfubon1787250602929"
+        agent._on_event(
+            "401",
+            "[委託單資訊] 自訂欄位包含無效字元[ ..---_-]，已清空該欄位",
+        )
+        warning_text = " ".join(
+            str(c.args[0]) if c.args else str(c)
+            for c in mock_logger.warning.call_args_list
+        )
+        self.assertIn("user_def rejected", warning_text)
+        self.assertIn("last_user_def=", warning_text)
+        self.assertIn(agent._last_user_def, warning_text)
+        self.assertIn(agent.trace_id, warning_text)
 
     @patch.object(OrderAgent, "_do_login")
     def test_reconnect_logs_out_and_relogins(self, mock_do_login):

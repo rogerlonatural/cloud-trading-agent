@@ -1,5 +1,6 @@
 import collections
 import json
+import re
 import threading
 import time
 import traceback
@@ -195,6 +196,15 @@ def _iter_batches(qty, batch_size=ORDER_BATCH_QTY):
         batch = min(remaining, batch_size)
         yield batch
         remaining -= batch
+
+
+def _sanitize_user_def(raw) -> str:
+    """Fubon user_def allows only [A-Za-z0-9]. Other chars trigger on_event 401.
+
+    Live 2026-08-21: trace_id ``TXF 1.3.2m-...`` → 自訂欄位包含無效字元[ ..---_-].
+    """
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", str(raw or ""))
+    return cleaned or "FubonAgent"
 
 
 class RateLimiter:
@@ -655,6 +665,17 @@ class OrderAgent(OrderAgentBase):
                 format_inline(content),
                 format_inline(code_or_err),
             )
+            content_s = str(content or "")
+            code_s = str(code)
+            # 401 here is 委託單資訊 (user_def), not HTTP 401 / session-dead.
+            if code_s in ("401", "401.0") or "自訂欄位" in content_s or "無效字元" in content_s:
+                logger.warning(
+                    f"[{self.trace_id}] on_event 401 user_def rejected "
+                    f"(Fubon allows A-Za-z0-9 only). "
+                    f"content={format_inline(content)} "
+                    f"last_user_def={getattr(self, '_last_user_def', None)!r} "
+                    f"trace_id={self.trace_id!r}"
+                )
             if code in DISCONNECT_EVENT_CODES:
                 if self._should_ignore_disconnect_event(code, content):
                     logger.info(
@@ -790,7 +811,10 @@ class OrderAgent(OrderAgentBase):
         return sym
 
     def _position_qty(self, position) -> int:
-        for attr in ("tradable_lot", "tradable_lots", "orig_lots", "lot", "quantity"):
+        # tradable_* is remaining size. orig_lots is 原始口數 and must not be used
+        # for flatten/close qty (live 2026-08-21: leftover orig 2+1 after MAYDAY
+        # close re-sold as 新倉). `lot`/`quantity` remain as SDK/test aliases.
+        for attr in ("tradable_lot", "tradable_lots", "lot", "quantity"):
             val = getattr(position, attr, None)
             if val in (None, ""):
                 continue
@@ -802,6 +826,9 @@ class OrderAgent(OrderAgentBase):
             except (TypeError, ValueError):
                 continue
         return 0
+
+    def _open_positions(self, positions):
+        return [p for p in (positions or []) if self._position_qty(p) > 0]
 
     @staticmethod
     def _as_float(val):
@@ -825,7 +852,7 @@ class OrderAgent(OrderAgentBase):
         return None
 
     def _check_margin_sufficient(
-        self, symbol, qty, buy_sell=ORDER_TYPE_BUY, price=0
+        self, symbol, qty, buy_sell=ORDER_TYPE_BUY, price=0, order_type=None
     ) -> bool:
         """Proactive margin check: estimate_margin vs available_margin.
 
@@ -839,9 +866,11 @@ class OrderAgent(OrderAgentBase):
         query_estimate_margin is_success=False as insufficient).
         """
         try:
-            # Match the real order side/price so estimate reflects the place path
+            # Match the real order side/price/offset so estimate reflects the place path
             # (old code always used BUY + market price=0, which often failed).
-            order = self._create_futures_order(buy_sell, price, qty, symbol)
+            order = self._create_futures_order(
+                buy_sell, price, qty, symbol, order_type=order_type
+            )
             self._rate_limiter.acquire()
             estimate_result = self.sdk.futopt.query_estimate_margin(
                 self.current_account, order
@@ -1216,11 +1245,12 @@ class OrderAgent(OrderAgentBase):
             # expected_action, when given, must be a BSAction member (Buy/Sell) to
             # match the SDK-returned position.buy_sell/direction value below.
             is_expected = False
+            open_positions = self._open_positions(positions)
             if not expected_action:
-                if not positions:
+                if not open_positions:
                     is_expected = True
             else:
-                for position in positions:
+                for position in open_positions:
                     direction = getattr(
                         position, "buy_sell", getattr(position, "direction", None)
                     )
@@ -1267,7 +1297,15 @@ class OrderAgent(OrderAgentBase):
 
     # -- order construction / placement --------------------------------------
 
-    def _create_futures_order(self, buy_sell, price, qty, symbol):
+    def _create_futures_order(
+        self, buy_sell, price, qty, symbol, order_type=None
+    ):
+        user_def = _sanitize_user_def(self.trace_id)
+        self._last_user_def = user_def
+        if user_def != str(self.trace_id or ""):
+            logger.info(
+                f"[{self.trace_id}] user_def sanitized {self.trace_id!r} -> {user_def!r}"
+            )
         return FutOptOrder(
             buy_sell=BSAction.Buy if buy_sell == ORDER_TYPE_BUY else BSAction.Sell,
             symbol=symbol,
@@ -1276,8 +1314,8 @@ class OrderAgent(OrderAgentBase):
             market_type=FutOptMarketType.Future,
             price_type=FutOptPriceType.Market if not price else FutOptPriceType.Limit,
             time_in_force=TimeInForce.ROD,
-            order_type=FutOptOrderType.Auto,
-            user_def=self.trace_id,
+            order_type=order_type or FutOptOrderType.Auto,
+            user_def=user_def,
         )
 
     def _wrap_place_order_result(self, trade) -> str:
@@ -1323,11 +1361,15 @@ class OrderAgent(OrderAgentBase):
                 retry += 1
                 time.sleep(retry * 3)
 
-    def _place_order(self, product, buy_sell, price=0, qty=1):
+    def _place_order(self, product, buy_sell, price=0, qty=1, order_type=None):
         try:
             symbol = self._convert_symbol(product)
             if price and not self._check_margin_sufficient(
-                symbol, qty, buy_sell=buy_sell, price=price
+                symbol,
+                qty,
+                buy_sell=buy_sell,
+                price=price,
+                order_type=order_type,
             ):
                 raise NotEnoughMoneyError(
                     "Estimated margin insufficient for qty=%s" % qty
@@ -1339,9 +1381,21 @@ class OrderAgent(OrderAgentBase):
                 )
                 return dict(api="place_order", success=True, result="dry_run", order_id="dry_run")
 
-            order = self._create_futures_order(buy_sell, price, qty, symbol)
+            order = self._create_futures_order(
+                buy_sell, price, qty, symbol, order_type=order_type
+            )
+            logger.info(
+                f"[{self.trace_id}] _place_order > symbol={symbol} "
+                f"buy_sell={buy_sell} price={price} qty={qty} "
+                f"order_type={order.order_type} user_def={order.user_def!r}"
+            )
             trade = self._unwrap_order_payload(self._retry_place_order(order))
+            order_id = getattr(trade, "order_no", getattr(trade, "order_id", None))
             status = str(getattr(trade, "status", getattr(trade, "order_status", "")))
+            logger.info(
+                f"[{self.trace_id}] _place_order result > order_id={order_id!r} "
+                f"status={status!r} symbol={symbol} buy_sell={buy_sell} qty={qty}"
+            )
             if status == ORDER_STATUS_FAILED:
                 raise self._classify_order_failure(
                     status,
@@ -1351,7 +1405,7 @@ class OrderAgent(OrderAgentBase):
                 api="place_order",
                 success=True,
                 result=self._wrap_place_order_result(trade),
-                order_id=getattr(trade, "order_no", getattr(trade, "order_id", None)),
+                order_id=order_id,
             )
         except NotEnoughMoneyError:
             raise
@@ -1399,17 +1453,23 @@ class OrderAgent(OrderAgentBase):
             response, trades, positions = self._has_open_interest(product)
             results.append(response)
 
-        if not positions:
-            return results
-
         # Use _position_matches_product (not raw symbol equality): HybridPosition
         # uses accounting codes (FITM/FITX/FIMTX) while commands carry order roots
         # (TMFH6/TXFH6/...). Strict equality silently skips all closes (live incident
         # 2026-07-31 MAYDAY TMFH6 with FITM positions, success=true, no place_order).
+        open_positions = [
+            p
+            for p in self._open_positions(positions)
+            if self._position_matches_product(p, product)
+        ]
+        if not open_positions:
+            logger.info(
+                f"[{self.trace_id}] _mayday_futures > already flat, skip place"
+            )
+            return results
+
         orders = []
-        for position in positions or []:
-            if not self._position_matches_product(position, product):
-                continue
+        for position in open_positions:
             direction = getattr(position, "buy_sell", getattr(position, "direction", None))
             qty = self._position_qty(position)
             for batch_qty in _iter_batches(qty):
@@ -1418,14 +1478,22 @@ class OrderAgent(OrderAgentBase):
                     buy_sell=ORDER_TYPE_BUY if direction == BSAction.Sell else ORDER_TYPE_SELL,
                     qty=batch_qty,
                     price=price or 0,
+                    # Close-only: Auto would open new shorts/longs after flatten
+                    # (live 2026-08-21 MAYDAY MXFI6: a0AaL/M closed 3 longs, then
+                    # Auto retries a0AaZ/a0Aaa/a0Aao opened 4 shorts).
+                    order_type=FutOptOrderType.Close,
                 )
                 results.append(order_response)
                 orders.append(order_response)
                 if not order_response["success"]:
                     return results
 
-        for order_response in orders:
-            results.append(self._check_order_info(product, None, order_response.get("order_id")))
+        if orders:
+            # One empty-book check after all closes. Per-order checks fail while
+            # later batches (e.g. 2+1) are still open and trigger extra MAYDAY retries.
+            results.append(
+                self._check_order_info(product, None, orders[-1].get("order_id"))
+            )
         return results
 
     def MayDay(self, product, price=None):
