@@ -9,8 +9,11 @@ from fubon_agent.api.base import NeedRetryError, NotEnoughMoneyError
 from fubon_agent.api.fubon_api import (
     BSAction,
     FutOptOrderType,
+    MAYDAY_MAX_OUTER_RETRY,
+    ORDER_TYPE_SELL,
     OrderAgent,
     RateLimiter,
+    USER_DEF_MAX_LEN,
     _sanitize_user_def,
 )
 
@@ -320,7 +323,85 @@ class TestOrderBatching(unittest.TestCase):
         agent._mayday_futures("MXFI6")
 
         self.assertEqual(agent.sdk.futopt.place_order.call_count, 2)
-        agent._check_order_info.assert_called_once_with("MXFI6", None, "a0AaM")
+        agent._check_order_info.assert_called_once_with(
+            "MXFI6", None, ["a0AaL", "a0AaM"]
+        )
+
+    def test_mayday_chases_sell_limit_below_market_when_closing_longs(self):
+        """Live 2026-08-21 21:30: Close S @45206 sat unfilled; chase must go below market."""
+        agent = make_agent()
+        pos = MagicMock(symbol="FIMTX", buy_sell=BSAction.Buy, lot=3)
+        agent._has_open_interest = MagicMock(
+            return_value=(
+                dict(api="list_positions", success=True, result="[]"),
+                [],
+                [pos],
+            )
+        )
+        agent._check_order_info = MagicMock(
+            return_value=dict(api="check_order_info", success=True, result="{}")
+        )
+        agent._get_market_ref_price = MagicMock(return_value=45100)
+        agent.sdk.futopt.place_order.return_value = MagicMock(
+            order_no="a04je", status="10"
+        )
+        agent.sdk.futopt.convert_symbol.return_value = "MXFI6"
+
+        agent._mayday_futures("MXFI6", price=45206)
+
+        order = agent.sdk.futopt.place_order.call_args.args[1]
+        self.assertEqual(order.buy_sell, BSAction.Sell)
+        self.assertEqual(order.order_type, FutOptOrderType.Close)
+        self.assertEqual(int(order.price), 45100 - fubon_api_module.PRICE_CHASE_BUFFER)
+        self.assertEqual(agent._last_flatten_side, ORDER_TYPE_SELL)
+
+    def test_check_order_info_flatten_succeeds_when_close_orders_filled(self):
+        """Filled closes count as flatten even if query still shows leftover lots."""
+        agent = make_agent()
+        leftover = SimpleNamespace(
+            symbol="FIMTX", buy_sell=BSAction.Buy, tradable_lot=2
+        )
+        agent._has_open_interest = MagicMock(
+            return_value=(
+                dict(api="list_positions", success=True, result="[]"),
+                [],
+                [leftover],
+            )
+        )
+        agent.sdk.futopt.get_order_results.return_value = MagicMock(
+            is_success=True,
+            data=[
+                SimpleNamespace(order_no="a04je", status="50", symbol="MXFI6"),
+                SimpleNamespace(order_no="a04jf", status="50", symbol="MXFI6"),
+            ],
+        )
+
+        result = agent._check_order_info("MXFI6", None, ["a04je", "a04jf"])
+
+        self.assertTrue(result["success"])
+
+    @patch("fubon_agent.api.fubon_api.time.sleep")
+    def test_check_order_info_flatten_raises_when_limit_unfilled(self, _sleep):
+        """Live 2026-08-21 21:30: status=10 never flattened; must NeedRetryError."""
+        agent = make_agent()
+        pos = SimpleNamespace(
+            symbol="FIMTX", buy_sell=BSAction.Buy, tradable_lot=3
+        )
+        agent._has_open_interest = MagicMock(
+            return_value=(
+                dict(api="list_positions", success=True, result="[]"),
+                [SimpleNamespace(order_no="a04je", status="10")],
+                [pos],
+            )
+        )
+        agent.sdk.futopt.get_order_results.return_value = MagicMock(
+            is_success=True,
+            data=[SimpleNamespace(order_no="a04je", status="10", symbol="MXFI6")],
+        )
+
+        with self.assertRaises(NeedRetryError) as ctx:
+            agent._check_order_info("MXFI6", None, ["a04je"])
+        self.assertIn("better price", str(ctx.exception))
 
     def test_place_order_defaults_to_auto_order_type(self):
         agent = make_agent()
@@ -338,19 +419,21 @@ class TestOrderBatching(unittest.TestCase):
         """Live 2026-08-21 on_event 401: 無效字元[ ..---_-] from command_id."""
         raw = "TXF 1.3.2m-MXFI6-small-roger_fubon-1787250602929"
         cleaned = _sanitize_user_def(raw)
-        self.assertEqual(cleaned, "TXF132mMXFI6smallrogerfubon1787250602929")
-        self.assertRegex(cleaned, r"^[A-Za-z0-9]+$")
-        self.assertIn("1787250602929", cleaned)
+        self.assertEqual(cleaned, "TXF132mMXF")
+        self.assertRegex(cleaned, r"^[A-Za-z0-9]{1,10}$")
+        self.assertEqual(len(cleaned), USER_DEF_MAX_LEN)
 
     def test_sanitize_user_def_empty_falls_back(self):
         self.assertEqual(_sanitize_user_def(""), "FubonAgent")
         self.assertEqual(_sanitize_user_def(" --- "), "FubonAgent")
+        self.assertLessEqual(len(_sanitize_user_def("FubonAgent")), USER_DEF_MAX_LEN)
 
     def test_create_futures_order_uses_sanitized_user_def(self):
         agent = make_agent()
         agent.trace_id = "TXF 1.3.2m-MXFI6-small-roger_fubon-1787250602929"
         order = agent._create_futures_order("S", 44717, 2, "MXFI6")
-        self.assertEqual(order.user_def, "TXF132mMXFI6smallrogerfubon1787250602929")
+        self.assertEqual(order.user_def, "TXF132mMXF")
+        self.assertEqual(len(order.user_def), USER_DEF_MAX_LEN)
         self.assertEqual(agent._last_user_def, order.user_def)
 
     def test_place_order_passes_contract_symbol_through(self):
@@ -732,6 +815,44 @@ class TestPriceChasingRetry(unittest.TestCase):
 
         self.assertEqual(call_prices, [100, 50])
         self.assertTrue(result[-1]["success"])
+
+    def test_mayday_chases_sell_price_down_on_retry(self):
+        """MayDay used to re-place the same limit; must chase like CloseAndSell."""
+        agent = make_agent()
+        agent._get_market_ref_price = MagicMock(return_value=None)
+        agent._last_flatten_side = ORDER_TYPE_SELL
+        call_prices = []
+
+        def fake_mayday(product, price=None):
+            call_prices.append(price)
+            if len(call_prices) < 3:
+                raise NeedRetryError("not filled yet")
+            return [dict(api="place_order", success=True, result="ok")]
+
+        agent._mayday_futures = MagicMock(side_effect=fake_mayday)
+        result = agent.MayDay("MXFI6", price=45206)
+
+        self.assertEqual(call_prices, [45206, 45156, 45106])
+        self.assertTrue(result[-1]["success"])
+
+    def test_mayday_gives_up_after_bounded_retries(self):
+        agent = make_agent()
+        agent._get_market_ref_price = MagicMock(return_value=None)
+        agent._last_flatten_side = ORDER_TYPE_SELL
+        call_prices = []
+
+        def fake_mayday(product, price=None):
+            call_prices.append(price)
+            raise NeedRetryError("still not filled")
+
+        agent._mayday_futures = MagicMock(side_effect=fake_mayday)
+        result = agent.MayDay("MXFI6", price=45206)
+
+        self.assertFalse(result[-1]["success"])
+        self.assertEqual(result[-1]["api"], "MayDay")
+        self.assertEqual(len(call_prices), MAYDAY_MAX_OUTER_RETRY + 1)
+        self.assertEqual(call_prices[0], 45206)
+        self.assertEqual(call_prices[1], 45156)
 
     def test_close_and_buy_chases_above_soft_cap_when_market_runs(self):
         agent = make_agent()
@@ -1142,6 +1263,30 @@ class TestReconnect(unittest.TestCase):
         self.assertIn("last_user_def=", warning_text)
         self.assertIn(agent._last_user_def, warning_text)
         self.assertIn(agent.trace_id, warning_text)
+
+    @patch("fubon_agent.api.fubon_api.logger")
+    def test_on_event_400_length_does_not_log_401_rejected(self, mock_logger):
+        """Live 2026-08-21 21:30: code 400 length-truncate was logged as 401 reject."""
+        agent = make_agent()
+        agent._connected = True
+        agent.trace_id = "TXF 1.3.2m-MXFI6"
+        agent._last_user_def = "TXF132mMXF"
+        agent._on_event(
+            "400",
+            "[委託單資訊] 自訂欄位長度超過10位元，您的文字[TXF132mMXFI6smallrogerfubon1787320802859]，"
+            "系統將進行自動截取；請檢視自訂欄位的長度。",
+        )
+        self.assertTrue(agent._connected)
+        warning_text = " ".join(
+            str(c.args[0]) if c.args else str(c)
+            for c in mock_logger.warning.call_args_list
+        )
+        info_text = " ".join(
+            str(c.args[0]) if c.args else str(c)
+            for c in mock_logger.info.call_args_list
+        )
+        self.assertNotIn("user_def rejected", warning_text)
+        self.assertIn("user_def truncated", info_text)
 
     @patch.object(OrderAgent, "_do_login")
     def test_reconnect_logs_out_and_relogins(self, mock_do_login):

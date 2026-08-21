@@ -30,13 +30,16 @@ ORDER_BATCH_QTY = 20
 ORDER_TYPE_BUY = "B"
 ORDER_TYPE_SELL = "S"
 
-# Order verification / chase-limit pricing (CloseAndBuy / CloseAndSell)
+# Order verification / chase-limit pricing (CloseAndBuy / CloseAndSell / MayDay)
 ORDER_CHECK_MAX_RETRY = 6  # was 3; longer wait for fill before bumping price
 ORDER_CHECK_SLEEP_CAP_SEC = 15
 CLOSE_OPEN_MAX_OUTER_RETRY = 5  # was 2 (3 attempts total)
+MAYDAY_MAX_OUTER_RETRY = 3  # retry > 2 in live 2026-08-21 (4 attempts total)
 PRICE_RETRY_STEP = 50  # was 25; larger step when chasing market
 PRICE_RETRY_LIMIT_OFFSET = 200  # was 90 from initial strategy price
 PRICE_CHASE_BUFFER = 30  # place at least market ± this many points
+# Fubon user_def: A-Za-z0-9 only, max 10 chars (on_event 400 auto-truncates).
+USER_DEF_MAX_LEN = 10
 
 # Backward-compatible aliases (older tests/docs may still reference these)
 PRICE_CHASE_STEP = PRICE_RETRY_STEP
@@ -199,12 +202,15 @@ def _iter_batches(qty, batch_size=ORDER_BATCH_QTY):
 
 
 def _sanitize_user_def(raw) -> str:
-    """Fubon user_def allows only [A-Za-z0-9]. Other chars trigger on_event 401.
+    """Fubon user_def allows only [A-Za-z0-9], max 10 chars.
 
-    Live 2026-08-21: trace_id ``TXF 1.3.2m-...`` → 自訂欄位包含無效字元[ ..---_-].
+    Live 2026-08-21: trace_id ``TXF 1.3.2m-...`` → on_event 401 無效字元,
+    then after strip still over 10 → on_event 400 auto-truncate.
     """
     cleaned = re.sub(r"[^A-Za-z0-9]", "", str(raw or ""))
-    return cleaned or "FubonAgent"
+    if not cleaned:
+        return "FubonAgent"
+    return cleaned[:USER_DEF_MAX_LEN]
 
 
 class RateLimiter:
@@ -667,8 +673,23 @@ class OrderAgent(OrderAgentBase):
             )
             content_s = str(content or "")
             code_s = str(code)
-            # 401 here is 委託單資訊 (user_def), not HTTP 401 / session-dead.
-            if code_s in ("401", "401.0") or "自訂欄位" in content_s or "無效字元" in content_s:
+            # 400/401 here are 委託單資訊 (user_def), not HTTP / session-dead.
+            # Do not treat length-truncate (400) as invalid-char reject (401):
+            # live 2026-08-21 21:30 logged 400 as "401 user_def rejected".
+            is_length_trunc = (
+                code_s in ("400", "400.0") or "長度超過" in content_s
+            )
+            is_invalid_char = (
+                code_s in ("401", "401.0") or "無效字元" in content_s
+            )
+            if is_length_trunc:
+                logger.info(
+                    f"[{self.trace_id}] on_event user_def truncated "
+                    f"(Fubon max {USER_DEF_MAX_LEN} chars). "
+                    f"content={format_inline(content)} "
+                    f"last_user_def={getattr(self, '_last_user_def', None)!r}"
+                )
+            elif is_invalid_char:
                 logger.warning(
                     f"[{self.trace_id}] on_event 401 user_def rejected "
                     f"(Fubon allows A-Za-z0-9 only). "
@@ -829,6 +850,67 @@ class OrderAgent(OrderAgentBase):
 
     def _open_positions(self, positions):
         return [p for p in (positions or []) if self._position_qty(p) > 0]
+
+    def _format_open_position_rows(self, positions) -> str:
+        rows = []
+        for p in positions or []:
+            direction = getattr(p, "buy_sell", getattr(p, "direction", None))
+            rows.append(
+                {
+                    "symbol": getattr(p, "symbol", getattr(p, "stock_no", None)),
+                    "side": str(direction),
+                    "qty": self._position_qty(p),
+                }
+            )
+        return json.dumps(rows, default=str)
+
+    @staticmethod
+    def _as_order_ids(target_order):
+        if not target_order:
+            return []
+        if isinstance(target_order, (list, tuple, set)):
+            return [str(x) for x in target_order if x not in (None, "")]
+        return [str(target_order)]
+
+    def _flatten_side_for_positions(self, open_positions):
+        """Close side for a flatten: S to cover longs, B to cover shorts.
+
+        None if empty or mixed long+short (retry should go market).
+        """
+        sides = set()
+        for position in open_positions or []:
+            direction = getattr(
+                position, "buy_sell", getattr(position, "direction", None)
+            )
+            sides.add(
+                ORDER_TYPE_BUY if direction == BSAction.Sell else ORDER_TYPE_SELL
+            )
+        if len(sides) == 1:
+            return next(iter(sides))
+        return None
+
+    def _lookup_order_statuses(self, order_ids):
+        """Map order_id -> status from get_order_results (includes filled)."""
+        wanted = {str(i) for i in order_ids if i not in (None, "")}
+        if not wanted:
+            return {}
+        try:
+            self._rate_limiter.acquire()
+            raw = self.sdk.futopt.get_order_results(self.current_account)
+            found = {}
+            for o in self._unwrap_sdk_list(raw):
+                oid = getattr(o, "order_no", getattr(o, "order_id", None))
+                if oid is None or str(oid) not in wanted:
+                    continue
+                found[str(oid)] = str(
+                    getattr(o, "status", getattr(o, "order_status", "")) or ""
+                )
+            return found
+        except Exception as e:
+            logger.warning(
+                f"[{self.trace_id}] _lookup_order_statuses failed: {e}"
+            )
+            return {}
 
     @staticmethod
     def _as_float(val):
@@ -1230,9 +1312,10 @@ class OrderAgent(OrderAgentBase):
         return max(stepped, soft_floor)
 
     def _check_order_info(self, product, expected_action, target_order=""):
+        target_ids = self._as_order_ids(target_order)
         logger.info(
             f"[{self.trace_id}] _check_order_info > [{product}] expected: {expected_action}, "
-            f"order_id: {target_order}"
+            f"order_id: {target_ids or target_order}"
         )
         retry = 0
         while True:
@@ -1249,6 +1332,19 @@ class OrderAgent(OrderAgentBase):
             if not expected_action:
                 if not open_positions:
                     is_expected = True
+                elif target_ids:
+                    # Query lag can leave tradable rows after the close fills.
+                    # Live 2026-08-21 21:30: status=10 never filled, so this
+                    # path does not succeed until every close id is 50.
+                    statuses = self._lookup_order_statuses(target_ids)
+                    if statuses and all(
+                        statuses.get(oid) == ORDER_STATUS_FILLED for oid in target_ids
+                    ):
+                        logger.info(
+                            f"[{self.trace_id}] _check_order_info flatten orders filled "
+                            f"ids={target_ids} leftover={self._format_open_position_rows(open_positions)}"
+                        )
+                        is_expected = True
             else:
                 for position in open_positions:
                     direction = getattr(
@@ -1262,21 +1358,28 @@ class OrderAgent(OrderAgentBase):
                     api="check_order_info", success=True, result=response["result"]
                 )
 
-            if target_order:
+            if target_ids:
                 for trade in trades or []:
-                    order_id = getattr(
-                        trade, "order_no", getattr(trade, "order_id", None)
+                    order_id = str(
+                        getattr(trade, "order_no", getattr(trade, "order_id", None))
+                        or ""
                     )
                     status = str(
                         getattr(trade, "status", getattr(trade, "order_status", ""))
                     )
-                    if order_id == target_order and status == ORDER_STATUS_FAILED:
+                    if order_id in target_ids and status == ORDER_STATUS_FAILED:
                         raise self._classify_order_failure(
                             status,
                             self._sdk_attr(trade, "error_message", "message") or "",
                         )
 
             if retry >= ORDER_CHECK_MAX_RETRY:
+                if not expected_action:
+                    logger.warning(
+                        f"[{self.trace_id}] _check_order_info flatten still open "
+                        f"product={product} ids={target_ids} "
+                        f"rows={self._format_open_position_rows(open_positions)}"
+                    )
                 raise NeedRetryError(
                     f"[{self.trace_id}] Check order info is not as expected, "
                     f"retry with better price!"
@@ -1466,18 +1569,31 @@ class OrderAgent(OrderAgentBase):
             logger.info(
                 f"[{self.trace_id}] _mayday_futures > already flat, skip place"
             )
+            self._last_flatten_side = None
             return results
+
+        flatten_side = self._flatten_side_for_positions(open_positions)
+        self._last_flatten_side = flatten_side
+        logger.info(
+            f"[{self.trace_id}] _mayday_futures > product={product} "
+            f"strategy_price={price} flatten_side={flatten_side} "
+            f"rows={self._format_open_position_rows(open_positions)}"
+        )
 
         orders = []
         for position in open_positions:
             direction = getattr(position, "buy_sell", getattr(position, "direction", None))
             qty = self._position_qty(position)
+            buy_sell = ORDER_TYPE_BUY if direction == BSAction.Sell else ORDER_TYPE_SELL
+            place_price = 0
+            if price:
+                place_price = self._chase_limit_price(product, int(price), buy_sell)
             for batch_qty in _iter_batches(qty):
                 order_response = self._place_order(
                     product=product,
-                    buy_sell=ORDER_TYPE_BUY if direction == BSAction.Sell else ORDER_TYPE_SELL,
+                    buy_sell=buy_sell,
                     qty=batch_qty,
-                    price=price or 0,
+                    price=place_price,
                     # Close-only: Auto would open new shorts/longs after flatten
                     # (live 2026-08-21 MAYDAY MXFI6: a0AaL/M closed 3 longs, then
                     # Auto retries a0AaZ/a0Aaa/a0Aao opened 4 shorts).
@@ -1489,15 +1605,19 @@ class OrderAgent(OrderAgentBase):
                     return results
 
         if orders:
-            # One empty-book check after all closes. Per-order checks fail while
-            # later batches (e.g. 2+1) are still open and trigger extra MAYDAY retries.
+            # One empty-book (or all-closes-filled) check after all closes.
+            # Per-order checks fail while later batches (e.g. 2+1) are still open
+            # and trigger extra MAYDAY retries.
+            close_ids = [o.get("order_id") for o in orders if o.get("order_id")]
             results.append(
-                self._check_order_info(product, None, orders[-1].get("order_id"))
+                self._check_order_info(product, None, close_ids)
             )
         return results
 
     def MayDay(self, product, price=None):
         retry = 0
+        initial_price = int(price) if price else 0
+        price = initial_price if initial_price else None
         while True:
             if product.isnumeric():
                 return [dict(api="MayDay", success=False, result="Stock MayDay is not implemented yet (TODO)")]
@@ -1508,10 +1628,28 @@ class OrderAgent(OrderAgentBase):
                 logger.error(f"[{self.trace_id}] MayDay quota/margin failure {e}")
                 return [dict(api="MayDay", success=False, result=str(e))]
             except NeedRetryError as e:
-                if retry > 2:
+                if retry >= MAYDAY_MAX_OUTER_RETRY:
                     logger.error(f"[{self.trace_id}] Error after retry MayDay {e}")
                     return [dict(api="MayDay", success=False, result=str(e))]
                 retry += 1
+                # Live 2026-08-21 21:30: NeedRetryError re-placed the same 45206
+                # limit four times; CloseAnd* already chase here.
+                if price:
+                    side = getattr(self, "_last_flatten_side", None)
+                    if side:
+                        price = self._next_chase_price(
+                            product, price, side, initial_price
+                        )
+                    else:
+                        # Mixed or unknown book: market on retry so ROD cannot sit.
+                        logger.info(
+                            f"[{self.trace_id}] MayDay retry {retry} using market "
+                            f"(no single flatten side)"
+                        )
+                        price = None
+                logger.info(
+                    f"[{self.trace_id}] MayDay start retry {retry} with new price {price}"
+                )
 
     def _position_matches_product(
         self, position, product, converted=None, *, index_family=False
