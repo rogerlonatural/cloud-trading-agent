@@ -13,6 +13,9 @@ fubon_api:
   # apikey (default, production) | password (activation only)
   login_method: apikey
   is_dry_run: false
+  # Optional. Timeout (ms) for position / order queries (default 8000). A hung or
+  # 503 query makes MAYDAY fall back to payload/cached side+qty (Close-only order).
+  # position_query_timeout_ms: 8000
 
 agent_account_mapping:
   <agent_id_1>: <account_id_1>

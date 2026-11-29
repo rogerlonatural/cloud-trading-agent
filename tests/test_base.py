@@ -27,7 +27,8 @@ class FakeOrderAgent(OrderAgentBase):
     def HasOpenInterest(self, product):
         return [dict(api="HasOpenInterest", success=True, result=product)]
 
-    def MayDay(self, product, price=None):
+    def MayDay(self, product, price=None, **kwargs):
+        self.mayday_kwargs = kwargs
         return [dict(api="MayDay", success=True, result=product)]
 
     def Buy(self, product, price, qty=1, max_qty=0):

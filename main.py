@@ -3,7 +3,6 @@ import base64
 import json
 import logging
 import os
-import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -17,6 +16,7 @@ from pydantic import BaseModel
 from fubon_agent import get_config
 from fubon_agent.api.base import is_command_for_other_agent, process_order
 from fubon_agent.api.fubon_api import get_or_create_agent
+from fubon_agent.order_gate import PriorityOrderGate, command_priority
 
 # Cloud Run concurrency target: accept many in-flight requests on a single instance.
 # Fubon session is not safe for parallel place/query; serialize agent API use.
@@ -25,7 +25,11 @@ _request_executor = ThreadPoolExecutor(
     max_workers=MAX_IN_FLIGHT_REQUESTS,
     thread_name_prefix="pubsub-req",
 )
-_order_agent_lock = threading.Lock()
+# One Fubon session + singleton OrderAgent are shared by every account on this
+# service, so order-path commands still run one at a time; the gate lets MAYDAY
+# go ahead of other accounts' waiting commands (same-account order preserved).
+# See fubon_agent/order_gate.py for why per-account locks are not safe.
+_order_gate = PriorityOrderGate()
 
 
 @asynccontextmanager
@@ -135,8 +139,9 @@ def _handle_pubsub_payload(decoded_data: str) -> str:
     """
     Synchronous handler run in a worker thread.
 
-    Claim is concurrent-safe (GCS). Fubon order path is under _order_agent_lock
-    so max-instances=1 + concurrency=50 does not race the singleton session.
+    Claim is concurrent-safe (GCS). Fubon order path runs through _order_gate
+    (one command at a time, MAYDAY first across accounts) so max-instances=1 +
+    concurrency=50 does not race the singleton session.
     Returns HTTP-style status marker: "204" or raises.
     """
     order_payload = json.loads(decoded_data)
@@ -154,7 +159,8 @@ def _handle_pubsub_payload(decoded_data: str) -> str:
     if not try_claim_command(command_id, decoded_data):
         return "204"
 
-    with _order_agent_lock:
+    command = str(order_payload.get("command", ""))
+    with _order_gate.slot(str(agent_id), command_priority(command)):
         order_agent = get_or_create_agent()
         try:
             process_order(order_agent, order_payload)
