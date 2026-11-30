@@ -324,7 +324,7 @@ class TestOrderBatching(unittest.TestCase):
 
         self.assertEqual(agent.sdk.futopt.place_order.call_count, 2)
         agent._check_order_info.assert_called_once_with(
-            "MXFI6", None, ["a0AaL", "a0AaM"]
+            "MXFI6", None, ["a0AaL", "a0AaM"], unavailable_max_retry=1
         )
 
     def test_mayday_chases_sell_limit_below_market_when_closing_longs(self):
@@ -823,7 +823,7 @@ class TestPriceChasingRetry(unittest.TestCase):
         agent._last_flatten_side = ORDER_TYPE_SELL
         call_prices = []
 
-        def fake_mayday(product, price=None):
+        def fake_mayday(product, price=None, **kwargs):
             call_prices.append(price)
             if len(call_prices) < 3:
                 raise NeedRetryError("not filled yet")
@@ -841,7 +841,7 @@ class TestPriceChasingRetry(unittest.TestCase):
         agent._last_flatten_side = ORDER_TYPE_SELL
         call_prices = []
 
-        def fake_mayday(product, price=None):
+        def fake_mayday(product, price=None, **kwargs):
             call_prices.append(price)
             raise NeedRetryError("still not filled")
 

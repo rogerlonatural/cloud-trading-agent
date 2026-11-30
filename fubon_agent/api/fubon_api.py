@@ -18,6 +18,7 @@ from fubon_neo.constant import (
 
 from fubon_agent.api.base import (
     OrderAgentBase,
+    MayDayRetryUntilExpireError,
     NeedRetryError,
     NotEnoughMoneyError,
     logger,
@@ -35,6 +36,18 @@ ORDER_CHECK_MAX_RETRY = 6  # was 3; longer wait for fill before bumping price
 ORDER_CHECK_SLEEP_CAP_SEC = 15
 CLOSE_OPEN_MAX_OUTER_RETRY = 5  # was 2 (3 attempts total)
 MAYDAY_MAX_OUTER_RETRY = 3  # retry > 2 in live 2026-08-21 (4 attempts total)
+# MAYDAY resilience when the position query is unavailable (timeout / 503 /
+# maintenance) -- mirrors etensword-agent PR #8 / #10 (Shioaji incident
+# 2026-11-23 22:00: no close order was sent because the position query failed).
+POSITION_QUERY_TIMEOUT_MS = 8000  # override: fubon_api.position_query_timeout_ms
+POSITION_QUERY_UNAVAILABLE_MAX_RETRY = 1  # MAYDAY: give up the query after 1 retry
+POSITION_CACHE_MAX_AGE_SEC = 24 * 3600  # cached positions older than this are ignored
+MAYDAY_UNAVAILABLE_MAX_RETRY = 30  # hard cap even when expire_at is far away
+MAYDAY_UNAVAILABLE_RETRY_SLEEP_SEC = 5  # first backoff step
+MAYDAY_UNAVAILABLE_RETRY_SLEEP_CAP_SEC = 30  # backoff: 5, 10, 15, ... capped at 30s
+MAYDAY_FALLBACK_MARKET_AFTER = 2  # fallback attempts >= this go market (price=0)
+FALLBACK_MAX_REJECTED_ORDERS = 2  # stop placing fallback closes after this many rejects
+VALID_POSITION_DIRECTIONS = ("Buy", "Sell")
 PRICE_RETRY_STEP = 50  # was 25; larger step when chasing market
 PRICE_RETRY_LIMIT_OFFSET = 200  # was 90 from initial strategy price
 PRICE_CHASE_BUFFER = 30  # place at least market ± this many points
@@ -170,6 +183,70 @@ def _is_session_dead_error(ex: BaseException) -> bool:
     return False
 
 
+BROKER_UNAVAILABLE_MARKERS = (
+    "503",
+    "service unavailable",
+    "systemmaintenance",
+    "system maintenance",
+    "maintenance",
+    "系統維護",
+    "維護中",
+    "服務暫停",
+    "暫停服務",
+    "timed out",
+    "timeout",
+)
+
+
+class PositionQueryTimeoutError(TimeoutError):
+    """A position / order query did not return within the configured timeout."""
+
+
+def _is_broker_unavailable_error(ex: BaseException) -> bool:
+    """Broker/API temporarily unavailable (timeout, 503, maintenance).
+
+    Exact Fubon wording for maintenance is not documented in the repo, so this
+    is a best-effort text match; our own query timeout is always matched.
+    """
+    if isinstance(ex, TimeoutError):
+        return True
+    low = str(ex).lower()
+    return any(marker in low for marker in BROKER_UNAVAILABLE_MARKERS)
+
+
+def _run_with_timeout(fn, timeout_sec, what="query"):
+    """Run fn() in a daemon thread; raise PositionQueryTimeoutError on timeout.
+
+    A hung SDK call keeps running in its thread (it cannot be killed) but no
+    longer blocks MAYDAY, which falls back to payload/cache based closing.
+    """
+    if not timeout_sec or timeout_sec <= 0:
+        return fn()
+    box = {}
+
+    def _target():
+        try:
+            box["value"] = fn()
+        except Exception as e:  # noqa: BLE001 - re-raised in caller thread
+            box["error"] = e
+
+    thread = threading.Thread(target=_target, name=f"fubon-{what}", daemon=True)
+    thread.start()
+    thread.join(timeout_sec)
+    if thread.is_alive():
+        raise PositionQueryTimeoutError(
+            f"Fubon {what} timed out after {timeout_sec:g}s"
+        )
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def _direction_str(direction) -> str:
+    """BSAction -> "Buy" / "Sell" (anything that is not Sell counts as long)."""
+    return "Sell" if direction == BSAction.Sell else "Buy"
+
+
 def get_or_create_agent() -> "OrderAgent":
     """Return the process-wide Fubon OrderAgent singleton (login if needed).
 
@@ -286,6 +363,21 @@ class OrderAgent(OrderAgentBase):
                 f"'{LOGIN_METHOD_PASSWORD}', got {self.login_method!r}"
             )
         self.is_dry_run = strbool(fubon_cfg.get("is_dry_run", False))
+        self.position_query_timeout_ms = POSITION_QUERY_TIMEOUT_MS
+        raw_timeout = fubon_cfg.get("position_query_timeout_ms")
+        if raw_timeout not in (None, ""):
+            try:
+                parsed_timeout = int(raw_timeout)
+                if parsed_timeout > 0:
+                    self.position_query_timeout_ms = parsed_timeout
+                else:
+                    raise ValueError("must be > 0")
+            except (TypeError, ValueError):
+                logger.warning(
+                    f"Invalid fubon_api.position_query_timeout_ms={raw_timeout!r}; "
+                    f"using default {POSITION_QUERY_TIMEOUT_MS}"
+                )
+        logger.info(f"Set position_query_timeout_ms = {self.position_query_timeout_ms}")
         logger.info("Set is_dry_run = %s" % self.is_dry_run)
         logger.info(
             f"Login method = {self.login_method} "
@@ -306,6 +398,9 @@ class OrderAgent(OrderAgentBase):
         self._logout_at = 0.0
         self._rate_limiter = RateLimiter(max_calls=5, period=1.0)
         self.trace_id = ""
+        # (account_id, product) -> {"updated_at": ts, "rows": {"Buy": n, "Sell": n}}
+        # Built from successful position queries; used by the MAYDAY fallback.
+        self._position_cache = {}
 
     # -- session lifecycle -------------------------------------------------
 
@@ -1167,7 +1262,21 @@ class OrderAgent(OrderAgentBase):
             )
         return json.dumps(wrap_results, default=str)
 
-    def _has_open_interest(self, product, *, index_family=False):
+    def _position_query_timeout_sec(self) -> float:
+        return float(
+            getattr(self, "position_query_timeout_ms", POSITION_QUERY_TIMEOUT_MS)
+        ) / 1000.0
+
+    def _has_open_interest(
+        self, product, *, index_family=False, unavailable_max_retry=None
+    ):
+        """Query positions + working orders (each call bounded by the timeout).
+
+        ``unavailable_max_retry``: when set (MAYDAY), a timeout / 503 /
+        maintenance style failure gives up after that many retries instead of
+        the default ~30s of retries, so MAYDAY can fall back to a payload/cache
+        based close. Other errors keep the default retries.
+        """
         if not self.current_account:
             return (
                 dict(
@@ -1182,14 +1291,25 @@ class OrderAgent(OrderAgentBase):
             f"[{self.trace_id}] _has_open_interest > product={product} "
             f"index_family={index_family}"
         )
+        timeout_sec = self._position_query_timeout_sec()
         retry = 0
         session_reconnects = 0
         while True:
             try:
-                positions = self._list_positions(product, index_family=index_family)
-                trades = self._list_working_orders(
-                    product, index_family=index_family
+                positions = _run_with_timeout(
+                    lambda: self._list_positions(product, index_family=index_family),
+                    timeout_sec,
+                    "position query",
                 )
+                trades = _run_with_timeout(
+                    lambda: self._list_working_orders(
+                        product, index_family=index_family
+                    ),
+                    timeout_sec,
+                    "order query",
+                )
+                if not index_family:
+                    self._update_position_cache(product, positions)
                 return (
                     dict(
                         api="list_positions",
@@ -1218,7 +1338,14 @@ class OrderAgent(OrderAgentBase):
                             f"[{self.trace_id}] reconnect failed during "
                             f"_has_open_interest: {re_ex}, {traceback.format_exc()}"
                         )
-                if retry > 3:
+                if (
+                    unavailable_max_retry is not None
+                    and _is_broker_unavailable_error(e)
+                ):
+                    give_up = retry >= unavailable_max_retry
+                else:
+                    give_up = retry > 3
+                if give_up:
                     logger.error(
                         f"[{self.trace_id}] Error after retry _has_open_interest {e}, "
                         f"{traceback.format_exc()}"
@@ -1232,12 +1359,53 @@ class OrderAgent(OrderAgentBase):
                 time.sleep(retry * 3)
                 logger.info(f"[{self.trace_id}] _has_open_interest start retry {retry}")
 
+    # -- last-known position cache (MAYDAY fallback) -------------------------
+
+    def _position_cache_key(self, product):
+        return (str(self.account_id or ""), str(product))
+
+    def _update_position_cache(self, product, positions):
+        """Remember the last successfully queried open qty per direction.
+
+        An empty (flat) book clears the entry so a stale cache can never make
+        the fallback close a position that is already gone.
+        """
+        try:
+            if product == "__ALL__":
+                return
+            rows = {}
+            for position in self._open_positions(positions):
+                direction = _direction_str(
+                    getattr(position, "buy_sell", getattr(position, "direction", None))
+                )
+                rows[direction] = rows.get(direction, 0) + self._position_qty(position)
+            key = self._position_cache_key(product)
+            if rows:
+                self._position_cache[key] = {"updated_at": time.time(), "rows": rows}
+            else:
+                self._position_cache.pop(key, None)
+        except Exception as e:  # noqa: BLE001 - cache is best effort only
+            logger.info(f"[{self.trace_id}] _update_position_cache ignored: {e}")
+
+    def _get_cached_position(self, product):
+        entry = self._position_cache.get(self._position_cache_key(product))
+        if not entry:
+            return None
+        if time.time() - entry["updated_at"] > POSITION_CACHE_MAX_AGE_SEC:
+            return None
+        rows = {d: q for d, q in entry["rows"].items() if q > 0}
+        return rows or None
+
     def _get_market_ref_price(self, product):
         """Best-effort market reference for chase-limit pricing (position market_price)."""
         try:
             if not self.current_account:
                 return None
-            positions = self._list_positions(product)
+            positions = _run_with_timeout(
+                lambda: self._list_positions(product),
+                self._position_query_timeout_sec(),
+                "market price query",
+            )
             for position in positions:
                 for attr in (
                     "market_price",
@@ -1311,7 +1479,9 @@ class OrderAgent(OrderAgentBase):
             return stepped
         return max(stepped, soft_floor)
 
-    def _check_order_info(self, product, expected_action, target_order=""):
+    def _check_order_info(
+        self, product, expected_action, target_order="", unavailable_max_retry=None
+    ):
         target_ids = self._as_order_ids(target_order)
         logger.info(
             f"[{self.trace_id}] _check_order_info > [{product}] expected: {expected_action}, "
@@ -1319,9 +1489,17 @@ class OrderAgent(OrderAgentBase):
         )
         retry = 0
         while True:
-            response, trades, positions = self._has_open_interest(product)
+            if unavailable_max_retry is None:
+                response, trades, positions = self._has_open_interest(product)
+            else:
+                response, trades, positions = self._has_open_interest(
+                    product, unavailable_max_retry=unavailable_max_retry
+                )
             if not response["success"]:
-                raise NeedRetryError(
+                # Subclass of NeedRetryError: CloseAnd*/Buy behave as before;
+                # MayDay keeps retrying until expire_at and first checks
+                # whether its close orders already filled.
+                raise MayDayRetryUntilExpireError(
                     f"[{self.trace_id}] Failed to call _has_open_interest, retry!"
                 )
 
@@ -1464,15 +1642,27 @@ class OrderAgent(OrderAgentBase):
                 retry += 1
                 time.sleep(retry * 3)
 
-    def _place_order(self, product, buy_sell, price=0, qty=1, order_type=None):
+    def _place_order(
+        self,
+        product,
+        buy_sell,
+        price=0,
+        qty=1,
+        order_type=None,
+        skip_margin_check=False,
+    ):
         try:
             symbol = self._convert_symbol(product)
-            if price and not self._check_margin_sufficient(
-                symbol,
-                qty,
-                buy_sell=buy_sell,
-                price=price,
-                order_type=order_type,
+            if (
+                price
+                and not skip_margin_check
+                and not self._check_margin_sufficient(
+                    symbol,
+                    qty,
+                    buy_sell=buy_sell,
+                    price=price,
+                    order_type=order_type,
+                )
             ):
                 raise NotEnoughMoneyError(
                     "Estimated margin insufficient for qty=%s" % qty
@@ -1544,17 +1734,385 @@ class OrderAgent(OrderAgentBase):
         result.append(response)
         return result
 
-    def _mayday_futures(self, product, price=None):
+    # -- MAYDAY ---------------------------------------------------------------
+
+    @staticmethod
+    def _new_mayday_state():
+        # all_orders: every close order placed during this MAYDAY command
+        #   {order_id, qty, direction (of the position closed), cancelled}
+        # target: {"Buy": qty, "Sell": qty} of the position(s) being closed
+        return {
+            "attempt_orders": [],
+            "all_orders": [],
+            "target": None,
+            "target_source": None,
+            "fallback_count": 0,
+        }
+
+    @staticmethod
+    def _remember_mayday_order(state, order_response, qty, direction):
+        order_id = order_response.get("order_id")
+        if not order_id:
+            return
+        record = {
+            "order_id": str(order_id),
+            "qty": int(qty),
+            "direction": direction,
+            "cancelled": False,
+        }
+        state["attempt_orders"].append(record)
+        state["all_orders"].append(record)
+
+    def _lookup_order_fills(self, order_ids):
+        """order_id -> {status, filled, raw} from get_order_results.
+
+        Independent of the accounting (position) endpoint, so it still works
+        when the position query is down. Returns None when the query itself
+        failed/timed out (unknown); ids absent from the result are omitted.
+        """
+        wanted = {str(i) for i in order_ids if i not in (None, "")}
+        if not wanted:
+            return {}
+        try:
+            def _query():
+                self._rate_limiter.acquire()
+                return self.sdk.futopt.get_order_results(self.current_account)
+
+            raw = _run_with_timeout(
+                _query, self._position_query_timeout_sec(), "order results query"
+            )
+            found = {}
+            for o in self._unwrap_sdk_list(raw):
+                oid = self._sdk_attr(o, "order_no", "order_id")
+                if oid is None or str(oid) not in wanted:
+                    continue
+                filled = self._sdk_float(o, "filled_lot", "filled_lots", "filled_qty")
+                found[str(oid)] = {
+                    "status": str(self._sdk_attr(o, "status", "order_status") or ""),
+                    "filled": int(filled) if filled is not None else 0,
+                    "raw": o,
+                }
+            return found
+        except Exception as e:  # noqa: BLE001 - SDK raises arbitrary errors
+            logger.warning(f"[{self.trace_id}] _lookup_order_fills failed: {e}")
+            return None
+
+    @staticmethod
+    def _record_filled_qty(record, info):
+        if not info:
+            return 0
+        if info["status"] == ORDER_STATUS_FILLED:
+            return record["qty"]
+        return min(info["filled"], record["qty"])
+
+    def _mayday_filled_by_direction(self, state, fills):
+        filled = {}
+        for record in state["all_orders"]:
+            qty = self._record_filled_qty(record, fills.get(record["order_id"]))
+            filled[record["direction"]] = filled.get(record["direction"], 0) + qty
+        return filled
+
+    def _mayday_confirmed_filled_result(self, product, state):
+        """Success result when every MAYDAY close order is confirmed filled.
+
+        Used before MayDay restarts after a failure (e.g. the position query
+        timed out after the close filled): a filled close must be reported as
+        success, and never re-placed (live Shioaji 11/23 MXFL6: filled close
+        reported as failed).
+        """
+        if not state["all_orders"] or not state["target"]:
+            return None
+        fills = self._lookup_order_fills([o["order_id"] for o in state["all_orders"]])
+        if not fills:
+            return None
+        filled = self._mayday_filled_by_direction(state, fills)
+        if any(filled.get(d, 0) < q for d, q in state["target"].items()):
+            return None
+        return {
+            "api": "check_order_info",
+            "success": True,
+            "result": json.dumps(
+                {
+                    "confirmed_by": "order_results",
+                    "product": product,
+                    "target": state["target"],
+                    "orders": [
+                        {
+                            "order_id": o["order_id"],
+                            "qty": o["qty"],
+                            "filled": self._record_filled_qty(
+                                o, fills.get(o["order_id"])
+                            ),
+                        }
+                        for o in state["all_orders"]
+                    ],
+                },
+                default=str,
+            ),
+        }
+
+    def _resolve_fallback_target(self, product, qty, position_direction):
+        """({direction: qty}, source) to close without a position query, or None.
+
+        1. payload position_direction ("Buy" = long, "Sell" = short) + qty
+        2. last-known positions cached from a successful query (< 24h old)
+        Never guessed: unknown side/qty returns None.
+        """
+        try:
+            qty = int(qty or 0)
+        except (TypeError, ValueError):
+            qty = 0
+        direction = (
+            position_direction if position_direction in VALID_POSITION_DIRECTIONS else None
+        )
+        if direction and qty > 0:
+            return {direction: qty}, "payload"
+        cached = self._get_cached_position(product)
+        if not cached:
+            return None
+        if direction:
+            cached_qty = cached.get(direction, 0)
+            if cached_qty > 0:
+                return {direction: cached_qty}, "cache"
+            return None
+        if qty > 0 and len(cached) == 1:
+            (only_dir, cached_qty), = cached.items()
+            return {only_dir: min(qty, cached_qty)}, "cache"
+        return cached, "cache"
+
+    def _cancel_outstanding_mayday_orders(self, state):
+        """Cancel this MAYDAY's unfilled orders before placing a replacement.
+
+        Returns the fresh fills map. Refuses (raises) to proceed when an
+        outstanding order's state is unknown or cannot be cancelled, so a retry
+        can never double-close.
+        """
+        orders = [o for o in state["all_orders"] if not o["cancelled"]]
+        if not orders:
+            return {}
+        fills = self._lookup_order_fills([o["order_id"] for o in orders])
+        if fills is None:
+            raise MayDayRetryUntilExpireError(
+                f"[{self.trace_id}] cannot read order results; refuse to place "
+                f"another close order"
+            )
+        cancelled_any = False
+        for record in orders:
+            info = fills.get(record["order_id"])
+            if info is None:
+                raise MayDayRetryUntilExpireError(
+                    f"[{self.trace_id}] unknown outstanding order "
+                    f"{record['order_id']}; refuse to place another close order"
+                )
+            if self._record_filled_qty(record, info) >= record["qty"]:
+                continue
+            if info["status"] in (ORDER_STATUS_CANCELLED, ORDER_STATUS_FAILED):
+                record["cancelled"] = True
+                continue
+            try:
+                result = self.sdk.futopt.cancel_order(self.current_account, info["raw"])
+                if getattr(result, "is_success", None) is False:
+                    raise RuntimeError(f"cancel rejected: {getattr(result, 'message', None)!r}")
+            except Exception as e:
+                raise MayDayRetryUntilExpireError(
+                    f"[{self.trace_id}] cannot cancel outstanding order "
+                    f"{record['order_id']} ({e}); refuse to place another close order"
+                ) from e
+            record["cancelled"] = True
+            cancelled_any = True
+            logger.info(
+                f"[{self.trace_id}] fallback cancelled outstanding order {record['order_id']}"
+            )
+        if cancelled_any:
+            # A fill may have landed while cancelling: re-read before sizing.
+            fills = self._lookup_order_fills([o["order_id"] for o in state["all_orders"]])
+            if fills is None:
+                raise MayDayRetryUntilExpireError(
+                    f"[{self.trace_id}] cannot re-read order results after cancel; "
+                    f"refuse to place another close order"
+                )
+        return fills
+
+    def _mayday_futures_fallback(
+        self, product, price, qty, position_direction, state, results
+    ):
+        """Position query unavailable: send a Close-only order anyway.
+
+        Side/qty come from the payload (position_direction + qty) or the
+        <24h position cache. Unknown side/qty fails clearly
+        (MayDayRetryUntilExpireError: retried until expire_at, never guessed).
+        Orders are FutOptOrderType.Close, never Auto, so a stale/mistaken
+        fallback can only reduce a position, not open a new one.
+        """
+        if state["target"] is None:
+            resolved = self._resolve_fallback_target(product, qty, position_direction)
+            if resolved is not None:
+                state["target"], state["target_source"] = resolved
+        target = state["target"]
+        if not target:
+            raise MayDayRetryUntilExpireError(
+                f"[{self.trace_id}] position query failed and position side/qty for "
+                f"{product} is unknown (no payload position_direction+qty, no cache "
+                f"< {POSITION_CACHE_MAX_AGE_SEC // 3600}h); not guessing, retry"
+            )
+
+        fills = self._cancel_outstanding_mayday_orders(state) if state["all_orders"] else {}
+        rejected = sum(
+            1
+            for o in state["all_orders"]
+            if (fills.get(o["order_id"]) or {}).get("status") == ORDER_STATUS_FAILED
+        )
+        if rejected >= FALLBACK_MAX_REJECTED_ORDERS:
+            raise MayDayRetryUntilExpireError(
+                f"[{self.trace_id}] fallback close orders for {product} rejected "
+                f"{rejected} times; waiting for the position query"
+            )
+        filled = self._mayday_filled_by_direction(state, fills)
+        remaining = {d: q - filled.get(d, 0) for d, q in target.items()}
+        remaining = {d: q for d, q in remaining.items() if q > 0}
+        logger.info(
+            f"[{self.trace_id}] _mayday_futures fallback > product={product} "
+            f"target={target} source={state['target_source']} filled={filled} "
+            f"remaining={remaining}"
+        )
+        if not remaining:
+            confirmed = self._mayday_confirmed_filled_result(product, state)
+            results.append(
+                confirmed
+                or {
+                    "api": "check_order_info",
+                    "success": True,
+                    "result": "fallback: nothing left to close",
+                }
+            )
+            return results
+
+        attempt = state["fallback_count"]
+        state["fallback_count"] += 1
+        state["attempt_orders"] = []
+        placed = []
+        for direction, left in remaining.items():
+            buy_sell = ORDER_TYPE_BUY if direction == "Sell" else ORDER_TYPE_SELL
+            self._last_flatten_side = buy_sell if len(remaining) == 1 else None
+            place_price = 0
+            if price and attempt < MAYDAY_FALLBACK_MARKET_AFTER:
+                # Same chase buffer as the normal path, without any market query
+                # (the broker query path is what is down).
+                buffer = PRICE_CHASE_BUFFER
+                place_price = (
+                    int(price) + buffer if buy_sell == ORDER_TYPE_BUY else int(price) - buffer
+                )
+            while left > 0:
+                batch_qty = min(left, ORDER_BATCH_QTY)
+                order_response = self._place_order(
+                    product=product,
+                    buy_sell=buy_sell,
+                    qty=batch_qty,
+                    price=place_price,
+                    order_type=FutOptOrderType.Close,
+                    # Margin pre-check uses the same (down) accounting API and a
+                    # close does not need extra margin.
+                    skip_margin_check=True,
+                )
+                results.append(order_response)
+                self._remember_mayday_order(state, order_response, batch_qty, direction)
+                if not order_response["success"]:
+                    raise MayDayRetryUntilExpireError(
+                        f"[{self.trace_id}] fallback close order for {product} failed: "
+                        f"{order_response.get('result')}; retry"
+                    )
+                if order_response.get("order_id") == "dry_run":
+                    return results
+                placed.append(state["attempt_orders"][-1])
+                left -= batch_qty
+        results.append(self._wait_fallback_fill(product, state, placed))
+        return results
+
+    def _wait_fallback_fill(self, product, state, orders):
+        retry = 0
+        ids = [o["order_id"] for o in orders]
+        while True:
+            fills = self._lookup_order_fills(ids)
+            if fills:
+                if all(
+                    self._record_filled_qty(o, fills.get(o["order_id"])) >= o["qty"]
+                    for o in orders
+                ):
+                    return {
+                        "api": "check_order_info",
+                        "success": True,
+                        "result": json.dumps(
+                            {
+                                "confirmed_by": "order_results",
+                                "fallback": True,
+                                "product": product,
+                                "orders": [
+                                    {"order_id": o["order_id"], "qty": o["qty"]}
+                                    for o in orders
+                                ],
+                            }
+                        ),
+                    }
+                for o in orders:
+                    info = fills.get(o["order_id"]) or {}
+                    if (
+                        info.get("status") == ORDER_STATUS_FAILED
+                        and self._record_filled_qty(o, info) < o["qty"]
+                    ):
+                        raise MayDayRetryUntilExpireError(
+                            f"[{self.trace_id}] fallback close order {o['order_id']} "
+                            f"rejected; retry"
+                        )
+            if retry >= ORDER_CHECK_MAX_RETRY:
+                raise MayDayRetryUntilExpireError(
+                    f"[{self.trace_id}] fallback close order(s) for {product} not "
+                    f"confirmed filled yet; retry"
+                )
+            retry += 1
+            sleep_sec = min(retry * 3, ORDER_CHECK_SLEEP_CAP_SEC)
+            logger.info(
+                f"[{self.trace_id}] _wait_fallback_fill start retry {retry} after {sleep_sec}s"
+            )
+            time.sleep(sleep_sec)
+
+    def _mayday_futures(
+        self,
+        product,
+        price=None,
+        *,
+        qty=0,
+        position_direction=None,
+        state=None,
+    ):
+        if state is None:
+            state = self._new_mayday_state()
+        state["attempt_orders"] = []
         results = []
-        response, trades, positions = self._has_open_interest(product)
+        response, trades, positions = self._has_open_interest(
+            product, unavailable_max_retry=POSITION_QUERY_UNAVAILABLE_MAX_RETRY
+        )
         results.append(response)
         if not response["success"]:
-            return results
+            return self._mayday_futures_fallback(
+                product, price, qty, position_direction, state, results
+            )
 
         if trades:
             self._cancel_ongoing_trades(trades)
-            response, trades, positions = self._has_open_interest(product)
+            cancelled_ids = {
+                str(self._sdk_attr(t, "order_no", "order_id") or "") for t in trades
+            }
+            for record in state["all_orders"]:
+                if record["order_id"] in cancelled_ids:
+                    record["cancelled"] = True
+            response, trades, positions = self._has_open_interest(
+                product, unavailable_max_retry=POSITION_QUERY_UNAVAILABLE_MAX_RETRY
+            )
             results.append(response)
+            if not response["success"]:
+                return self._mayday_futures_fallback(
+                    product, price, qty, position_direction, state, results
+                )
 
         # Use _position_matches_product (not raw symbol equality): HybridPosition
         # uses accounting codes (FITM/FITX/FIMTX) while commands carry order roots
@@ -1572,6 +2130,15 @@ class OrderAgent(OrderAgentBase):
             self._last_flatten_side = None
             return results
 
+        if state["target"] is None:
+            target = {}
+            for position in open_positions:
+                direction = _direction_str(
+                    getattr(position, "buy_sell", getattr(position, "direction", None))
+                )
+                target[direction] = target.get(direction, 0) + self._position_qty(position)
+            state["target"], state["target_source"] = target, "positions"
+
         flatten_side = self._flatten_side_for_positions(open_positions)
         self._last_flatten_side = flatten_side
         logger.info(
@@ -1582,9 +2149,10 @@ class OrderAgent(OrderAgentBase):
 
         orders = []
         for position in open_positions:
-            direction = getattr(position, "buy_sell", getattr(position, "direction", None))
+            raw_direction = getattr(position, "buy_sell", getattr(position, "direction", None))
+            direction = _direction_str(raw_direction)
             qty = self._position_qty(position)
-            buy_sell = ORDER_TYPE_BUY if direction == BSAction.Sell else ORDER_TYPE_SELL
+            buy_sell = ORDER_TYPE_BUY if raw_direction == BSAction.Sell else ORDER_TYPE_SELL
             place_price = 0
             if price:
                 place_price = self._chase_limit_price(product, int(price), buy_sell)
@@ -1601,6 +2169,7 @@ class OrderAgent(OrderAgentBase):
                 )
                 results.append(order_response)
                 orders.append(order_response)
+                self._remember_mayday_order(state, order_response, batch_qty, direction)
                 if not order_response["success"]:
                     return results
 
@@ -1610,28 +2179,76 @@ class OrderAgent(OrderAgentBase):
             # and trigger extra MAYDAY retries.
             close_ids = [o.get("order_id") for o in orders if o.get("order_id")]
             results.append(
-                self._check_order_info(product, None, close_ids)
+                self._check_order_info(
+                    product,
+                    None,
+                    close_ids,
+                    unavailable_max_retry=POSITION_QUERY_UNAVAILABLE_MAX_RETRY,
+                )
             )
         return results
 
-    def MayDay(self, product, price=None):
+    def MayDay(
+        self,
+        product,
+        price=None,
+        qty=0,
+        position_direction=None,
+        expire_at=None,
+    ):
         retry = 0
+        unavailable_count = 0
         initial_price = int(price) if price else 0
         price = initial_price if initial_price else None
+        state = self._new_mayday_state()
         while True:
             if product.isnumeric():
                 return [dict(api="MayDay", success=False, result="Stock MayDay is not implemented yet (TODO)")]
             try:
-                return self._mayday_futures(product, price)
+                return self._mayday_futures(
+                    product,
+                    price,
+                    qty=qty,
+                    position_direction=position_direction,
+                    state=state,
+                )
             except NotEnoughMoneyError as e:
                 # MayDay closes existing lots; do not qty-reduce a flatten.
                 logger.error(f"[{self.trace_id}] MayDay quota/margin failure {e}")
                 return [dict(api="MayDay", success=False, result=str(e))]
             except NeedRetryError as e:
-                if retry >= MAYDAY_MAX_OUTER_RETRY:
+                # Never restart once our close order(s) are confirmed filled.
+                confirmed = self._mayday_confirmed_filled_result(product, state)
+                if confirmed is not None:
+                    logger.info(
+                        f"[{self.trace_id}] MayDay > close order(s) already filled; "
+                        f"not restarting: {e}"
+                    )
+                    return [confirmed]
+                unavailable = isinstance(e, MayDayRetryUntilExpireError)
+                sleep_sec = min(
+                    MAYDAY_UNAVAILABLE_RETRY_SLEEP_SEC * (unavailable_count + 1),
+                    MAYDAY_UNAVAILABLE_RETRY_SLEEP_CAP_SEC,
+                )
+                before_expiry = expire_at is not None and (
+                    time.time() + sleep_sec < float(expire_at)
+                )
+                if unavailable and expire_at is not None and not before_expiry:
+                    # Never hold the order gate past the command's expire_at.
+                    logger.error(f"[{self.trace_id}] MayDay expired while retrying: {e}")
+                    return [{"api": "MayDay", "success": False, "result": str(e)}]
+                can_extend = (
+                    unavailable
+                    and before_expiry
+                    and retry < MAYDAY_UNAVAILABLE_MAX_RETRY
+                )
+                if retry >= MAYDAY_MAX_OUTER_RETRY and not can_extend:
                     logger.error(f"[{self.trace_id}] Error after retry MayDay {e}")
                     return [dict(api="MayDay", success=False, result=str(e))]
                 retry += 1
+                if unavailable:
+                    unavailable_count += 1
+                    time.sleep(sleep_sec)
                 # Live 2026-08-21 21:30: NeedRetryError re-placed the same 45206
                 # limit four times; CloseAnd* already chase here.
                 if price:

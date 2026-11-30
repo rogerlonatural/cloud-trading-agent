@@ -143,7 +143,15 @@ class OrderAgentBase(object):
                 return self.HasOpenInterest(product)
 
             if command == AgentCommand.MAYDAY:
-                return self.MayDay(product, price)
+                # position_direction (optional): direction of the open position
+                # being closed ("Buy" = long, "Sell" = short). Older senders omit it.
+                return self.MayDay(
+                    product,
+                    price,
+                    qty=qty,
+                    position_direction=props.get("position_direction"),
+                    expire_at=expire_at,
+                )
 
             if command == AgentCommand.CLOSE_AND_SELL:
                 return self.CloseAndSell(product, price, qty)
@@ -177,7 +185,7 @@ class OrderAgentBase(object):
     def HasOpenInterest(self, product):
         raise NotImplementedError()
 
-    def MayDay(self, product, price=None):
+    def MayDay(self, product, price=None, qty=0, position_direction=None, expire_at=None):
         raise NotImplementedError()
 
     def CloseAndSell(self, product, price, qty=1):
@@ -201,6 +209,11 @@ class OrderAgentBase(object):
 
 class NeedRetryError(RuntimeError):
     pass
+
+
+class MayDayRetryUntilExpireError(NeedRetryError):
+    """MAYDAY could not act yet (position query unavailable, side/qty unknown,
+    fallback close not filled). MayDay retries with backoff until expire_at."""
 
 
 class NotEnoughMoneyError(RuntimeError):
