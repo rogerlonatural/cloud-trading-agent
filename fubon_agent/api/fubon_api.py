@@ -5,8 +5,8 @@ import threading
 import time
 import traceback
 
-# Verify these import paths against the actual installed fubon_neo wheel before
-# relying on this module in production (package is not on PyPI, see plan doc).
+# fubon_neo is published on PyPI as ``fubon-neo`` (since 2026-11-12); import
+# paths below were verified against fubon-neo 2.5.0 (Python 3.8-3.13, abi3).
 from fubon_neo.sdk import FubonSDK, FutOptOrder
 from fubon_neo.constant import (
     BSAction,
@@ -115,14 +115,21 @@ def is_index_futures_code(code: str) -> bool:
     return False
 
 
-# Fubon often returns is_success=False + these messages for empty query sets
-# (positions / order results) instead of is_success=True with data=[].
-# Treat as empty list, not a hard SDK failure (live 2026-07-31 MAYDAY MXFH6/TXFH6).
+# SDK < 2.5.0: Fubon returned is_success=False + these messages for empty query
+# sets (positions / order results) instead of is_success=True with data=[].
+# SDK >= 2.5.0: futures query_single_position / query_hybrid_position-style
+# position queries, close-position records and futopt batch order list return
+# is_success=True with data=[] when nothing matches. Both shapes must be treated
+# as an empty list, not a hard SDK failure (live 2026-07-31 MAYDAY MXFH6/TXFH6).
+# Keep the legacy markers so a rollback to an older SDK still behaves the same.
 EMPTY_SDK_RESULT_MESSAGES = (
     "查無任何資料",
     "查無資料",
     "無資料",
 )
+
+# Fubon requires the new-generation API SDK >= 2.5.0 before 2026/12/31.
+MIN_FUBON_NEO_VERSION = (2, 5, 0)
 
 _singleton_agent = None
 
@@ -131,6 +138,40 @@ class TooManyConnectionsError(RuntimeError):
     """Raised when Fubon login is rejected for connection quota."""
 
     pass
+
+
+def _parse_version_tuple(text) -> tuple:
+    parts = []
+    for chunk in str(text or "").split("."):
+        m = re.match(r"\d+", chunk)
+        if not m:
+            break
+        parts.append(int(m.group()))
+    return tuple(parts)
+
+
+def check_fubon_neo_version():
+    """Log (never raise) the installed fubon-neo version vs the 2.5.0 minimum.
+
+    Returns ``(installed_version_or_None, ok)``. Non-fatal on purpose: an
+    unknown/old version must not stop a MAYDAY flatten from running.
+    """
+    from importlib import metadata
+
+    try:
+        installed = metadata.version("fubon-neo")
+    except metadata.PackageNotFoundError as e:  # e.g. wheel installed under old name
+        logger.warning(f"fubon-neo version unknown ({e}); need >= 2.5.0")
+        return None, False
+    ok = _parse_version_tuple(installed) >= MIN_FUBON_NEO_VERSION
+    if ok:
+        logger.info(f"fubon-neo {installed} (>= 2.5.0 OK)")
+    else:
+        logger.warning(
+            f"fubon-neo {installed} is older than 2.5.0; Fubon requires >= 2.5.0 "
+            "before 2026/12/31 -- rebuild the image with fubon-neo>=2.5.0"
+        )
+    return installed, ok
 
 
 def _is_connection_limit_error(ex: BaseException) -> bool:
@@ -475,7 +516,7 @@ class OrderAgent(OrderAgentBase):
             )
         if not hasattr(sdk, "apikey_login"):
             raise RuntimeError(
-                "Installed fubon_neo does not expose apikey_login (need SDK >= v2.2.7)"
+                "Installed fubon_neo does not expose apikey_login (need SDK >= v2.2.7; Fubon requires >= 2.5.0)"
             )
         logger.info(
             f"[{self.trace_id}] Authenticating with API Key "
@@ -490,6 +531,7 @@ class OrderAgent(OrderAgentBase):
         logger.info(
             f"[{self.trace_id}] Start login (method={self.login_method}) ..."
         )
+        check_fubon_neo_version()
         while True:
             try:
                 self.sdk = FubonSDK()
@@ -845,9 +887,11 @@ class OrderAgent(OrderAgentBase):
     def _unwrap_sdk_list(self, result):
         """Normalize Fubon Result{is_success,data} or bare list/None to a list.
 
-        Empty-book messages (e.g. 查無任何資料) are returned as [] even when
-        is_success is False — Fubon uses that pair for no rows, not a transport
-        error. Real failures still raise.
+        SDK >= 2.5.0 returns is_success=True with data=[] for "no rows"
+        (callers must test ``data``, not ``is_success``). SDK < 2.5.0 returned
+        is_success=False + 查無任何資料 for the same case; those legacy messages
+        are still returned as [] so behavior is identical on both versions.
+        Real failures still raise.
         """
         if result is None:
             return []

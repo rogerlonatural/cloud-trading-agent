@@ -212,9 +212,10 @@ def _default_sdk_factory() -> Any:
         from fubon_neo.sdk import FubonSDK
     except ImportError as exc:
         raise ImportError(
-            "fubon_neo is not installed. Download the platform wheel from "
+            "fubon_neo is not installed. Run `pip install \"fubon-neo>=2.5.0\"` "
+            "(PyPI, published since 2026-11-12) or install the platform wheel from "
             "https://www.fbs.com.tw/TradeAPI/docs/download/download-sdk "
-            "and `pip install` it into this venv."
+            "into this venv."
         ) from exc
     return FubonSDK()
 
