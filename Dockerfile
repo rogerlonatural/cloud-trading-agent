@@ -1,10 +1,9 @@
-# Fubon agent app image (linux/amd64 only — official fubon_neo Linux wheel is
-# manylinux x86_64; no arm64 Linux wheel).
+# Fubon agent app image (linux/amd64).
 #
-# Official Fubon docs do not provide a Dockerfile. Stage the Linux wheel from
-# the SDK portal before build:
-#   fubon_neo-*-cp37-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
-# cloud_build_agent_app.sh pulls it from GCS into the build context.
+# fubon_neo is installed from PyPI as `fubon-neo` (published since 2026-11-12;
+# Fubon requires SDK >= 2.5.0 before 2026/12/31). The manylinux x86_64 wheel
+# (cp37-abi3, works on Python 3.8-3.13) is pulled by pip -- no wheel is staged
+# into the build context any more. Version floor lives in requirements.txt.
 FROM --platform=linux/amd64 python:3.12-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -16,22 +15,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# fubon_neo is not on PyPI — staged into the build context (gitignored).
-COPY fubon_neo-*.whl /tmp/
-RUN set -eux; \
-    whl=$(ls /tmp/fubon_neo-*.whl); \
-    echo "Installing wheel: $whl"; \
-    case "$whl" in \
-      *manylinux*x86_64*.whl) ;; \
-      *) echo "ERROR: need Linux manylinux x86_64 fubon_neo wheel, got: $whl" >&2; exit 1 ;; \
-    esac; \
-    pip install --no-cache-dir --upgrade pip; \
-    pip install --no-cache-dir "$whl"; \
-    rm -f /tmp/fubon_neo-*.whl; \
-    python -c "from fubon_neo.sdk import FubonSDK; print('fubon_neo OK', FubonSDK)"
-
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r requirements.txt \
+    && python -c "import importlib.metadata as m; from fubon_neo.sdk import FubonSDK; v=m.version('fubon-neo'); print('fubon-neo', v, FubonSDK); assert tuple(int(x) for x in v.split('.')[:3]) >= (2, 5, 0), 'need fubon-neo >= 2.5.0'"
 
 COPY . .
 RUN pip install --no-cache-dir /app/

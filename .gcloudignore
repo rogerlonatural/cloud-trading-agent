@@ -1,6 +1,5 @@
 # Source upload for `gcloud builds submit`.
-# Unlike .gitignore, this MUST allow the staged Linux fubon_neo wheel
-# (Dockerfile does COPY fubon_neo-*.whl).
+# fubon-neo is installed from PyPI during the build (no staged wheel needed).
 
 .git/
 .venv/
@@ -16,4 +15,3 @@ log/
 *.egg-info/
 .DS_Store
 llms-full.md
-# Keep fubon_neo-*.whl (explicitly not ignored)

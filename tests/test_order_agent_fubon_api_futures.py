@@ -1,3 +1,4 @@
+import importlib.metadata
 import threading
 import time
 import unittest
@@ -15,6 +16,7 @@ from fubon_agent.api.fubon_api import (
     RateLimiter,
     USER_DEF_MAX_LEN,
     _sanitize_user_def,
+    check_fubon_neo_version,
 )
 
 
@@ -1353,3 +1355,60 @@ class TestRateLimiter(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFubonNeo250EmptyShape(unittest.TestCase):
+    """SDK >= 2.5.0: no rows => is_success=True, data=[] (was is_success=False)."""
+
+    def test_unwrap_success_with_empty_list(self):
+        agent = make_agent()
+        raw = MagicMock(is_success=True, message=None, data=[])
+        self.assertEqual(agent._unwrap_sdk_list(raw), [])
+
+    def test_has_open_interest_success_with_empty_lists(self):
+        agent = make_agent()
+        agent.sdk.futopt_accounting.query_single_position.return_value = MagicMock(
+            is_success=True, message=None, data=[]
+        )
+        agent.sdk.futopt.get_order_results.return_value = MagicMock(
+            is_success=True, message=None, data=[]
+        )
+
+        response, trades, positions = agent._has_open_interest("TXFL6")
+
+        self.assertTrue(response["success"])
+        self.assertEqual(positions, [])
+        self.assertEqual(trades, [])
+
+    def test_mayday_success_with_empty_book_is_noop(self):
+        agent = make_agent()
+        agent.sdk.futopt_accounting.query_single_position.return_value = MagicMock(
+            is_success=True, message=None, data=[]
+        )
+        agent.sdk.futopt.get_order_results.return_value = MagicMock(
+            is_success=True, message=None, data=[]
+        )
+
+        results = agent._mayday_futures("TXFL6")
+
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0]["success"])
+        agent.sdk.futopt.place_order.assert_not_called()
+
+
+class TestFubonNeoVersionCheck(unittest.TestCase):
+    def _check(self, version):
+        with patch("importlib.metadata.version", return_value=version):
+            return check_fubon_neo_version()
+
+    def test_250_and_newer_ok(self):
+        for v in ("2.5.0", "2.5.1", "2.10.0", "3.0.0"):
+            self.assertEqual(self._check(v), (v, True), msg=v)
+
+    def test_older_warns_but_does_not_raise(self):
+        for v in ("2.2.8", "2.4.0", "2.4.9"):
+            self.assertEqual(self._check(v), (v, False), msg=v)
+
+    def test_missing_package_does_not_raise(self):
+        with patch("importlib.metadata.version", side_effect=importlib.metadata.PackageNotFoundError("fubon-neo")):
+            self.assertEqual(check_fubon_neo_version(), (None, False))

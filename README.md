@@ -120,10 +120,10 @@ export FUBON_AGENT_CONF=$(pwd)/config/agent_settings.yaml  # fill in real values
 .venv/bin/uvicorn main:app --host 0.0.0.0 --port 8080 --reload
 ```
 
-Note: the `fubon_neo` SDK is **not on PyPI** — it must be downloaded once
-from Fubon's authenticated SDK portal and installed manually
-(`pip install fubon_neo-*.whl`) before `main.py` can actually run against a
-real account.
+Note: the `fubon_neo` SDK is published on PyPI as **`fubon-neo`** (since
+2026-11-12) and is pinned in `requirements.txt` (currently `2.5.0`; Fubon
+requires >= 2.5.0 before 2026/12/31). Python 3.8–3.13 are supported
+(abi3 wheels for Linux x86_64/aarch64, macOS, Windows).
 
 ## Testing
 
@@ -132,9 +132,8 @@ real account.
 .venv/bin/python -m pytest tests/
 ```
 
-All 27 tests run against a mocked `fubon_neo` module (stubbed in
-`tests/conftest.py`, since the real SDK can't be installed from PyPI) — no
-live credentials or network access required. Coverage: command
+All unit tests run against a mocked `fubon_neo` module (stubbed in
+`tests/conftest.py`) — no live credentials or network access required. Coverage: command
 dispatch/expiry/dedup (`test_base.py`), order batching/price-chasing
 retry/margin handling/reconnect/rate-limiting (
 `test_order_agent_fubon_api_futures.py`), and the stock-order TODO scope
@@ -148,9 +147,11 @@ Deploys to the same GCP projects as `etensword-agent`
 using a 2-tier Docker structure:
 
 1. **App image** (repo-root `Dockerfile`) — `python:3.12-slim-bookworm`
-   (linux/amd64) + Linux `fubon_neo` manylinux wheel + app code. Build with
-   `sh docker/agent_app/cloud_build_agent_app.sh [BUILD_VERSION]` (pulls the
-   wheel from a private GCS bucket into the build context first).
+   (linux/amd64) + `fubon-neo` from PyPI (version pinned in `requirements.txt`)
+   + app code. Build with
+   `sh docker/agent_app/cloud_build_agent_app.sh [BUILD_VERSION]` (Cloud
+   Build; no wheel staging needed any more). The build fails if the
+   installed `fubon-neo` is < 2.5.0.
 2. **`docker/<trader>_fubon/`** — per-trader image with that trader's
    `.cert/` baked in, based on `fubon-agent-app`. `docker/roger_fubon/`
    is the first trader (and a template for more) — copy it, rename
@@ -179,3 +180,14 @@ owns the upstream producer repo to wire up its subscription.
 
 See the planning doc for full detail:
 `~/.claude/plans/python-3-11-fubon-neo-synchronous-hejlsberg.md`.
+
+## Fubon Neo SDK 2.5.0 notes
+
+- Fubon requires SDK >= 2.5.0 before **2026/12/31**.
+- Behavior change in 2.5.0: futures `query_single_position`, close-position
+  record queries and futopt batch order list return `is_success=True` with
+  `data=[]` when there is no data (previously `is_success=False` + 「查無任何資料」).
+  `_unwrap_sdk_list()` handles both shapes, so MAYDAY / position logic is
+  unchanged. Source: https://www.fbs.com.tw/TradeAPI/docs/download/download-sdk/
+- `check_fubon_neo_version()` logs the installed version at every login and
+  warns when it is < 2.5.0.

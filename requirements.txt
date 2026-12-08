@@ -5,3 +5,7 @@ fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
 gunicorn>=23.0.0
 requests
+# Fubon Neo SDK: on PyPI since 2026-11-12; Fubon requires >= 2.5.0 before 2026/12/31.
+# Pinned exactly so a rebuild never silently picks up a new SDK for a live trading
+# agent; bump deliberately after reading the release notes.
+fubon-neo==2.5.0
